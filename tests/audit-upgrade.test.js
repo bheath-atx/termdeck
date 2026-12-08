@@ -143,6 +143,13 @@ function makeFetchMock(spec) {
   };
 }
 
+
+// supabase-cron-fixes 2026-12-08: rumen applies now require a passing
+// project guard, and cron schedules require the target function to be in
+// the deployed-function list. Tests that exercise the apply path inject both.
+const GUARD_OK = Object.freeze({ ok: true, errors: [] });
+const ALL_DEPLOYED = async () => ({ ok: true, slugs: ['rumen-tick', 'graph-inference', 'doctrine-scan'], source: 'test' });
+
 // ── Probe-set sanity ────────────────────────────────────────────────────────
 
 // Sprint 51.6 T3: probe set grew from 7 to 10 — adds memory_sessions.session_id
@@ -254,7 +261,9 @@ test('all SQL probes absent → all 9 migrations apply in PROBES order', async (
     pgClient: client,
     projectRef: 'abc123def456',
     probes: SQL_PROBES,
-    _migrations: mockMig
+    _migrations: mockMig,
+    projectGuard: GUARD_OK,
+    _listFunctions: ALL_DEPLOYED
   });
   assert.equal(result.missing.length, 11);
   assert.equal(result.applied.length, 11);
@@ -304,7 +313,9 @@ test('partial drift: weight present, source_agent absent → only 015 applies', 
     pgClient: client,
     projectRef: 'abc123def456',
     probes: SQL_PROBES,
-    _migrations: mockMig
+    _migrations: mockMig,
+    projectGuard: GUARD_OK,
+    _listFunctions: ALL_DEPLOYED
   });
   // mig 017's probe asks for 'session_id' and mig 018's probe asks for
   // 'rumen_processed_at' — neither is in the canned answers above, so
@@ -369,7 +380,9 @@ test('rumen 002 templating: applied SQL has projectRef substituted, no <project-
   const result = await auditUpgrade({
     pgClient: client,
     projectRef: 'realprojectref789',
-    _migrations: mockMig
+    _migrations: mockMig,
+    projectGuard: GUARD_OK,
+    _listFunctions: ALL_DEPLOYED
   });
   // Sprint 79 T3: the doctrine_registry+doctrine_jobs table probe (non-
   // templated) also reports absent and applies here — it comes first
@@ -405,7 +418,9 @@ test('templated migration without projectRef → applyTemplating throws → reco
   const result = await auditUpgrade({
     pgClient: client,
     // projectRef intentionally missing
-    _migrations: mockMig
+    _migrations: mockMig,
+    projectGuard: GUARD_OK,
+    _listFunctions: ALL_DEPLOYED
   });
   // All three TEMPLATED rumen apply attempts should fail (templating
   // throws). Audit continues, surfaces errors[], doesn't crash. The

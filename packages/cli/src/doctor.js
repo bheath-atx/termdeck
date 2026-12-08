@@ -374,6 +374,7 @@ async function _runSchemaCheck(opts = {}) {
     { name: 'Transcript backup',      checks: [] },
     { name: 'Rumen schema',           checks: [] },
     { name: 'Postgres extensions',    checks: [] },
+    { name: 'Edge Function crons',    checks: [] },
   ];
 
   try {
@@ -499,6 +500,51 @@ async function _runSchemaCheck(opts = {}) {
       status: (await checkPgVector(client)) ? 'pass' : 'fail',
       hint: dashboardHint,
     });
+
+    // supabase-cron-fixes 2026-12-08 (INSTALLER-PITFALLS ledger #22) —
+    // orphan crons: a cron.job that net.http_post's to /functions/v1/<slug>
+    // where <slug> is not deployed. cron.job_run_details is NOT consulted
+    // (pg_net is async — a 404ing cron still reports "succeeded").
+    const cronSection = sections[5].checks;
+    try {
+      const rumenGuard = require(path.join(SETUP_DIR, 'rumen-guard'));
+      const m = String(secrets.SUPABASE_URL || '').match(/^https?:\/\/([a-z0-9]{20})\.supabase\.(co|in)/);
+      const projectRef = rumenGuard.projectRefFromDatabaseUrl(secrets.DATABASE_URL) || (m && m[1]) || null;
+      const listing = optsObj._functionListing || (projectRef
+        ? await rumenGuard.listDeployedFunctions({ projectRef, allowCli: false })
+        : { ok: false, slugs: [], error: 'project ref unknown' });
+      const r = await rumenGuard.findOrphanCrons({ pgClient: client, projectRef, listing });
+      if (!r.ok) {
+        if (!/does not exist/i.test(r.error || '')) {
+          cronSection.push({ label: 'cron.job readable', status: 'fail', hint: r.error });
+        }
+      } else {
+        for (const c of r.crons) {
+          const orphan = r.orphans.find((o) => o.jobname === c.jobname);
+          const unverified = r.unverified.find((u) => u.jobname === c.jobname);
+          if (orphan) {
+            cronSection.push({
+              label: `cron ${c.jobname} -> ${c.slug}`,
+              status: 'fail',
+              hint: `${orphan.reason}. Deploy: termdeck init --rumen --only-functions ${c.slug} --project-ref ${projectRef}  |  or remove: termdeck init --rumen --cleanup --project-ref ${projectRef}`,
+            });
+          } else if (unverified) {
+            const has404 = r.gateway404s && r.gateway404s > 0;
+            cronSection.push({
+              label: `cron ${c.jobname} -> ${c.slug}`,
+              status: has404 ? 'fail' : 'pass',
+              hint: has404
+                ? `${r.gateway404s} "function not found" 404(s) in net._http_response (24h) and the deployed-function list is unavailable (${listing.error || 'no SUPABASE_ACCESS_TOKEN'}) — export SUPABASE_ACCESS_TOKEN and re-run doctor to name the orphan`
+                : `function list unavailable (${listing.error || 'no SUPABASE_ACCESS_TOKEN'}); no gateway 404s in 24h`,
+            });
+          } else {
+            cronSection.push({ label: `cron ${c.jobname} -> ${c.slug}`, status: 'pass', hint: '' });
+          }
+        }
+      }
+    } catch (err) {
+      cronSection.push({ label: 'orphan-cron probe', status: 'fail', hint: err && err.message ? err.message : String(err) });
+    }
   } finally {
     if (ownsClient) {
       try { await client.end(); } catch (_e) { /* ignore */ }

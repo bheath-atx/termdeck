@@ -26,6 +26,20 @@
 //   7. Test rumen-tick with a manual POST (graph-inference is cron-only)
 //   8. Apply pg_cron schedule migrations 002 (rumen-tick) AND 003 (graph-inference)
 //      with project ref substituted
+//
+// supabase-cron-fixes 2026-12-08 (INSTALLER-PITFALLS ledger #22):
+//   - Project guard BEFORE anything mutates: the target ref must match a
+//     `.supabase-expected-project-ref` pin (if one exists, walked up from cwd
+//     or ~/.termdeck/) AND be in an explicit allowlist (config.yaml
+//     rumen.allowedProjectRefs or --allow-project). --yes never bypasses it.
+//   - Cron only after a VERIFIED deploy: deploy -> verify every scheduled
+//     function is in the project's deployed function list -> smoke-test each
+//     -> schedule. Audit-upgrade no longer creates crons in this flow.
+//   - --only-functions <list> --project-ref <ref>: targeted deploy of one or
+//     more bundled functions (no DB, no secrets, no schedule).
+//   - --cleanup [--apply] [--include-vault] --project-ref <ref>: print (and
+//     with --apply, execute after the ref is typed back) cron.unschedule for
+//     every rumen job, optionally deleting the two rumen Vault secrets.
 
 const path = require('path');
 const fs = require('fs');
@@ -41,7 +55,8 @@ const {
   migrationTemplating,
   pgRunner,
   preconditions,
-  auditUpgrade: auditUpgradeMod
+  auditUpgrade: auditUpgradeMod,
+  rumenGuard
 } = require(SETUP_DIR);
 
 const {
@@ -95,10 +110,41 @@ const HELP = [
   'Usage: termdeck init --rumen [flags]',
   '',
   'Flags:',
-  '  --help            Print this message and exit',
-  '  --yes             Skip the project-ref confirmation',
-  '  --dry-run         Print what would run; touch nothing',
-  '  --skip-schedule   Deploy the function but do not install the pg_cron schedule',
+  '  --help                      Print this message and exit',
+  '  --yes                       Skip the Y/n confirmation prompts (NOT the project guard)',
+  '  --dry-run                   Print what would run; touch nothing',
+  '  --skip-schedule             Deploy the functions but do not install the pg_cron schedules',
+  '  --project-ref <ref>         Explicit target project. Required with --only-functions and',
+  '                              --cleanup; otherwise must equal the ref in SUPABASE_URL.',
+  '  --allow-project <ref>       Add <ref> to the Rumen project allowlist for this run',
+  '                              (repeatable or comma-separated). Persistent form:',
+  '                              rumen.allowedProjectRefs in ~/.termdeck/config.yaml.',
+  '  --only-functions <a,b>      Deploy only these bundled Edge Functions, verify they are',
+  '                              listed as deployed, and stop (no DB, secrets or cron).',
+  '                              Same `--use-api --no-verify-jwt` deploy and __RUMEN_VERSION__',
+  '                              templating as the full wizard.',
+  '  --cleanup                   Remove the Rumen cron jobs (rumen-tick, graph-inference-tick,',
+  '                              doctrine-scan, rumen-inbox-promote, inbox-promote,',
+  '                              rumen-extract-sweep). Dry-run by default: prints the SQL.',
+  '  --apply                     With --cleanup: execute the SQL after you type the ref back.',
+  '  --include-vault             With --cleanup: also delete the rumen_service_role_key and',
+  '                              graph_inference_service_role_key Vault secrets.',
+  '',
+  'Project guard (always on, --yes does not bypass it):',
+  '  The target ref must match .supabase-expected-project-ref (walked up from the',
+  '  current directory, then ~/.termdeck/) when such a pin exists, AND must be in the',
+  '  allowlist (config.yaml rumen.allowedProjectRefs and/or --allow-project).',
+  '',
+  'doctrine-scan and ANTHROPIC_API_KEY:',
+  '  doctrine-scan runs Phase A (DB-side detection) only when the project has no',
+  '  ANTHROPIC_API_KEY Edge Function secret. If ANTHROPIC_API_KEY IS set on the project',
+  '  (the full wizard sets it for rumen-tick), Phase B synthesis runs and sends memory',
+  '  content to a cloud LLM (Anthropic). Edge Function secrets are project-wide.',
+  '',
+  'Examples:',
+  '  termdeck init --rumen --only-functions doctrine-scan --project-ref <ref>',
+  '  termdeck init --rumen --cleanup --project-ref <ref>            # prints SQL only',
+  '  termdeck init --rumen --cleanup --apply --project-ref <ref>    # executes after confirm',
   '',
   'Requires: Supabase CLI and Deno already installed.',
   'Requires: `termdeck init --mnestra` has already run (needs secrets.env).',
@@ -106,14 +152,62 @@ const HELP = [
 ].join('\n');
 
 function parseFlags(argv) {
-  const out = { help: false, yes: false, dryRun: false, skipSchedule: false };
-  for (const a of argv) {
+  const out = {
+    help: false, yes: false, dryRun: false, skipSchedule: false,
+    projectRef: null, allowProjects: [], onlyFunctions: null,
+    cleanup: false, apply: false, includeVault: false, errors: []
+  };
+  const args = argv || [];
+  const takeValue = (i, name) => {
+    const v = args[i + 1];
+    if (v === undefined || String(v).startsWith('--')) {
+      out.errors.push(`${name} requires a value`);
+      return null;
+    }
+    return String(v);
+  };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
     if (a === '--help' || a === '-h') out.help = true;
     else if (a === '--yes' || a === '-y') out.yes = true;
     else if (a === '--dry-run') out.dryRun = true;
     else if (a === '--skip-schedule') out.skipSchedule = true;
+    else if (a === '--cleanup') out.cleanup = true;
+    else if (a === '--apply') out.apply = true;
+    else if (a === '--include-vault') out.includeVault = true;
+    else if (a === '--project-ref') { const v = takeValue(i, a); if (v !== null) { out.projectRef = v.trim(); i++; } }
+    else if (a.startsWith('--project-ref=')) out.projectRef = a.slice('--project-ref='.length).trim();
+    else if (a === '--allow-project') { const v = takeValue(i, a); if (v !== null) { out.allowProjects.push(...rumenGuard.normalizeRefList(v)); i++; } }
+    else if (a.startsWith('--allow-project=')) out.allowProjects.push(...rumenGuard.normalizeRefList(a.slice('--allow-project='.length)));
+    else if (a === '--only-functions') { const v = takeValue(i, a); if (v !== null) { out.onlyFunctions = rumenGuard.normalizeRefList(v); i++; } }
+    else if (a.startsWith('--only-functions=')) out.onlyFunctions = rumenGuard.normalizeRefList(a.slice('--only-functions='.length));
+  }
+  if (out.onlyFunctions && out.onlyFunctions.length === 0) out.errors.push('--only-functions needs at least one function name');
+  if (out.onlyFunctions && out.cleanup) out.errors.push('--only-functions and --cleanup cannot be combined');
+  if ((out.apply || out.includeVault) && !out.cleanup) out.errors.push('--apply / --include-vault are only valid with --cleanup');
+  if ((out.onlyFunctions || out.cleanup) && !out.projectRef) {
+    out.errors.push(`${out.cleanup ? '--cleanup' : '--only-functions'} requires an explicit --project-ref <ref>`);
   }
   return out;
+}
+
+// Gather pin + allowlist and decide whether `targetRef` may be modified.
+// Exposed for tests (injectable cwd/homedir/configPath/_fs).
+function guardTarget({ targetRef, flags, cwd, homedir, configPath, _fs } = {}) {
+  return rumenGuard.resolveProjectGuard({
+    targetRef,
+    cliAllow: (flags && flags.allowProjects) || [],
+    cwd, homedir, configPath, _fs
+  });
+}
+
+function printGuardResult(guard) {
+  if (guard.ok) {
+    const pinNote = guard.pin ? `pin ${guard.pin.path}` : 'no pin file found';
+    process.stdout.write(`→ Project guard: ${guard.targetRef} allowed (${pinNote}; allowlisted) ✓\n`);
+  } else {
+    process.stderr.write(rumenGuard.formatGuardRefusal(guard) + '\n');
+  }
 }
 
 function printBanner() {
@@ -348,7 +442,7 @@ async function applyRumenTables(secrets, dryRun) {
 // Errors are surfaced inline but do NOT abort the wizard — a single
 // failing probe (e.g., pg_cron not enabled when probing for cron.job)
 // shouldn't block the rest of the audit or the rest of the init flow.
-async function runRumenAudit(projectRef, secrets, dryRun) {
+async function runRumenAudit(projectRef, secrets, dryRun, projectGuard) {
   step('Audit-upgrade: probing for missing schema + cron artifacts...');
   if (dryRun) { ok('(dry-run)'); return true; }
   let client;
@@ -359,15 +453,25 @@ async function runRumenAudit(projectRef, secrets, dryRun) {
     return false;
   }
   try {
+    // supabase-cron-fixes 2026-12-08: crons are scheduled by this wizard
+    // itself, AFTER deploy + verify (deferCronApply). The audit still reports
+    // a PRESENT cron whose function is missing as a RED blocking finding —
+    // the deploy step below is what fixes it in this flow.
     const result = await auditUpgradeMod.auditUpgrade({
       pgClient: client,
-      projectRef
+      projectRef,
+      projectGuard,
+      deferCronApply: true
     });
-    if (result.applied.length === 0 && result.errors.length === 0 && result.skipped.length === 0) {
+    for (const b of (result.blocking || [])) {
+      process.stdout.write(`    ✗ RED ${b.name}: ${b.reason}\n`);
+    }
+    const nBlocking = (result.blocking || []).length;
+    if (nBlocking === 0 && result.applied.length === 0 && result.errors.length === 0 && result.skipped.length === 0) {
       ok(`(install up to date — ${result.probed.length} probes all present)`);
       return true;
     }
-    ok(`(probed ${result.probed.length}, applied ${result.applied.length}, skipped ${result.skipped.length})`);
+    ok(`(probed ${result.probed.length}, applied ${result.applied.length}, skipped ${result.skipped.length}, blocking ${nBlocking})`);
     for (const name of result.applied) {
       process.stdout.write(`    ✓ applied ${name}\n`);
     }
@@ -410,16 +514,29 @@ const FUNCTIONS_WITH_VERSION_PLACEHOLDER = new Set(['rumen-tick', 'doctrine-scan
 // state persists per-cwd in supabase/config.toml and the staged-functions
 // directory has none. Threading --project-ref through dodges link-state
 // coupling entirely. The flag is supported by supabase CLI v1.x and v2.x.
-function deployFunctions(rumenVersion, projectRef, dryRun) {
+// supabase-cron-fixes 2026-12-08: `opts.only` restricts the deploy to a
+// subset of bundled functions (--only-functions); `opts.runner` is a test
+// seam with runShell's shape.
+function deployFunctions(rumenVersion, projectRef, dryRun, opts = {}) {
   if (!projectRef || typeof projectRef !== 'string') {
     fail('deployFunctions: projectRef is required (Sprint 51.6 T3 — explicit --project-ref to dodge subprocess link-state isolation)');
     return false;
   }
-  const fnNames = migrations.listRumenFunctions();
-  if (fnNames.length === 0) {
+  const bundled = migrations.listRumenFunctions();
+  if (bundled.length === 0) {
     fail('no Rumen Edge Function source found in bundled setup or @jhizzard/rumen package');
     return false;
   }
+  let fnNames = bundled;
+  if (Array.isArray(opts.only)) {
+    const unknown = opts.only.filter((n) => !bundled.includes(n));
+    if (unknown.length > 0) {
+      fail(`unknown function(s): ${unknown.join(', ')} — bundled: ${bundled.join(', ')}`);
+      return false;
+    }
+    fnNames = bundled.filter((n) => opts.only.includes(n));
+  }
+  const runner = typeof opts.runner === 'function' ? opts.runner : runShell;
 
   step(`Staging ${fnNames.length} Edge Function(s) (${fnNames.join(', ')})...`);
   if (dryRun) { ok('(dry-run)'); return true; }
@@ -429,7 +546,7 @@ function deployFunctions(rumenVersion, projectRef, dryRun) {
   // project root. This mirrors how a real Supabase repo is laid out.
   let stage;
   try {
-    stage = stageRumenFunctions(rumenVersion);
+    stage = stageRumenFunctions(rumenVersion, { only: fnNames, projectRef });
   } catch (err) {
     fail(err.message);
     return false;
@@ -451,7 +568,7 @@ function deployFunctions(rumenVersion, projectRef, dryRun) {
     // index.ts)` even though the file IS present. `--use-api` uploads via
     // the Management API and bypasses Docker entirely. v1.0.8 fold-in.
     step(`Running: supabase functions deploy ${name} --project-ref ${projectRef} --no-verify-jwt --use-api...`);
-    const r = runShell('supabase', [
+    const r = runner('supabase', [
       'functions', 'deploy', name,
       '--project-ref', projectRef,
       '--no-verify-jwt',
@@ -474,12 +591,20 @@ function deployFunctions(rumenVersion, projectRef, dryRun) {
 // FUNCTIONS_WITH_VERSION_PLACEHOLDER (currently just rumen-tick). Other
 // files are copied verbatim. Returns the staging dir path or null if no
 // function source could be located.
-function stageRumenFunctions(rumenVersion) {
+//
+// supabase-cron-fixes 2026-12-08: `opts.only` stages a subset; when
+// `opts.projectRef` is given (only after the project guard passed) the stage
+// also gets `.supabase-expected-project-ref` + `supabase/.temp/project-ref`
+// holding that ref, so a project-ref guard wrapper around the supabase CLI
+// (which refuses `functions deploy` without a matching pin + link) accepts
+// the staged deploy for exactly the guarded project and no other.
+function stageRumenFunctions(rumenVersion, opts = {}) {
   if (!rumenVersion || !/^\d+\.\d+\.\d+/.test(rumenVersion)) {
     throw new Error(`stageRumenFunctions: invalid rumenVersion ${JSON.stringify(rumenVersion)}`);
   }
   const root = migrations.rumenFunctionsRoot();
-  const fnNames = migrations.listRumenFunctions();
+  let fnNames = migrations.listRumenFunctions();
+  if (Array.isArray(opts.only)) fnNames = fnNames.filter((n) => opts.only.includes(n));
   if (fnNames.length === 0) return null;
 
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'termdeck-rumen-stage-'));
@@ -514,7 +639,41 @@ project_id = "termdeck-rumen-stage"
 ${fnBlocks}`;
   fs.writeFileSync(path.join(stage, 'supabase', 'config.toml'), configToml);
 
+  if (opts.projectRef) {
+    if (!rumenGuard.isValidProjectRef(opts.projectRef)) {
+      throw new Error(`stageRumenFunctions: invalid projectRef ${JSON.stringify(opts.projectRef)}`);
+    }
+    fs.writeFileSync(path.join(stage, rumenGuard.PIN_FILENAME), `${opts.projectRef}\n`);
+    fs.mkdirSync(path.join(stage, 'supabase', '.temp'), { recursive: true });
+    fs.writeFileSync(path.join(stage, 'supabase', '.temp', 'project-ref'), opts.projectRef);
+  }
+
   return stage;
+}
+
+// supabase-cron-fixes 2026-12-08: verify every slug is in the project's
+// deployed function list (Management API with SUPABASE_ACCESS_TOKEN, else
+// `supabase functions list`). Fail-closed — "could not list" is a failure,
+// never a pass. Returns { ok, verified, missing, unverifiable, error }.
+async function verifyDeployed(projectRef, slugs, opts = {}) {
+  step(`Verifying deployed: ${slugs.join(', ')}...`);
+  const list = typeof opts.listImpl === 'function'
+    ? opts.listImpl
+    : () => rumenGuard.listDeployedFunctions({ projectRef });
+  let listing;
+  try { listing = await list(); }
+  catch (err) { listing = { ok: false, slugs: [], error: err.message }; }
+  const part = rumenGuard.partitionVerified(listing, slugs);
+  if (part.unverifiable.length > 0) {
+    fail(`could not list deployed functions (${part.error || 'unknown error'}) — refusing to treat as deployed`);
+    return { ok: false, ...part };
+  }
+  if (part.missing.length > 0) {
+    fail(`not in the deployed function list: ${part.missing.join(', ')}`);
+    return { ok: false, ...part };
+  }
+  ok(`(${listing.source || 'listed'})`);
+  return { ok: true, ...part };
 }
 
 // Sprint 51.5 T3: per-secret CLI loop. Pre-Sprint-51.5 this issued a single
@@ -788,6 +947,53 @@ async function testFunction(projectRef, secrets, dryRun) {
   return true;
 }
 
+// supabase-cron-fixes 2026-12-08: smoke-test a scheduled function that is
+// NOT rumen-tick (graph-inference, doctrine-scan). These run real work on
+// every invocation, so the bar is "the gateway routes to a deployed
+// function": HTTP 404 is a hard failure; 2xx passes; a response still pending
+// after `timeoutMs` passes (a missing function 404s immediately); any other
+// status passes with a warning (the function exists but reported an error —
+// check its logs). Returns { ok, status, note }.
+async function smokeTestFunction(projectRef, secrets, slug, opts = {}) {
+  step(`Smoke-testing ${slug} (must not be 404)...`);
+  if (opts.dryRun) { ok('(dry-run)'); return { ok: true, status: null, note: 'dry-run' }; }
+  const fetchFn = opts.fetchImpl || globalThis.fetch;
+  const timeoutMs = opts.timeoutMs || 20000;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let response;
+  try {
+    response = await fetchFn(`https://${projectRef}.supabase.co/functions/v1/${slug}`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${secrets.SUPABASE_SERVICE_ROLE_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      body: '{}',
+      signal: controller ? controller.signal : undefined
+    });
+  } catch (err) {
+    if (err && (err.name === 'AbortError' || /abort/i.test(String(err.message)))) {
+      ok(`(no response within ${Math.round(timeoutMs / 1000)}s — function is running, not 404)`);
+      return { ok: true, status: null, note: 'pending' };
+    }
+    fail(`network error: ${err && err.message ? err.message : err}`);
+    return { ok: false, status: null, note: 'network-error' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (response.status === 404) {
+    fail(`HTTP 404 — ${slug} is not deployed on ${projectRef}; refusing to schedule its cron`);
+    return { ok: false, status: 404, note: 'not-found' };
+  }
+  if (response.status >= 200 && response.status < 300) {
+    ok(`(HTTP ${response.status})`);
+    return { ok: true, status: response.status, note: 'ok' };
+  }
+  ok(`(HTTP ${response.status} — deployed but reported an error; check https://supabase.com/dashboard/project/${projectRef}/functions/${slug}/logs)`);
+  return { ok: true, status: response.status, note: 'deployed-error' };
+}
+
 // Sprint 42 T3: bundle of cron-schedule migrations whose `<project-ref>`
 // placeholder must be substituted at apply-time. Both are idempotent
 // (cron.unschedule + cron.schedule), so applying in sequence is safe even
@@ -808,14 +1014,26 @@ async function testFunction(projectRef, secrets, dryRun) {
 // migration — it has no cron.schedule call, so it is applied via the same
 // general migration-apply enumeration 001_rumen_tables.sql uses, not this list.
 const SCHEDULE_MIGRATIONS = [
-  { matcher: /002.*pg_cron/, label: '002_pg_cron_schedule (rumen-tick)' },
-  { matcher: /003.*graph_inference/, label: '003_graph_inference_schedule (graph-inference-tick)' },
-  { matcher: /005.*doctrine_scan/, label: '005_doctrine_scan_schedule (doctrine-scan)' }
+  { matcher: /002.*pg_cron/, label: '002_pg_cron_schedule (rumen-tick)', slug: 'rumen-tick' },
+  { matcher: /003.*graph_inference/, label: '003_graph_inference_schedule (graph-inference-tick)', slug: 'graph-inference' },
+  { matcher: /005.*doctrine_scan/, label: '005_doctrine_scan_schedule (doctrine-scan)', slug: 'doctrine-scan' }
 ];
+const SCHEDULED_FUNCTIONS = SCHEDULE_MIGRATIONS.map((m) => m.slug);
 
-async function applySchedule(projectRef, secrets, dryRun) {
+// supabase-cron-fixes 2026-12-08: `opts.verifiedSlugs` (array) is REQUIRED
+// outside dry-run — every schedule's function must have been verified
+// deployed (and smoke-tested) first. A cron is never created for a function
+// that is not in that set. `opts.pgConnect` is a test seam.
+async function applySchedule(projectRef, secrets, dryRun, opts = {}) {
   step('Applying pg_cron schedules (rumen-tick + graph-inference-tick + doctrine-scan)...');
   if (dryRun) { ok('(dry-run)'); return true; }
+
+  const verified = new Set(Array.isArray(opts.verifiedSlugs) ? opts.verifiedSlugs : []);
+  const unverified = SCHEDULE_MIGRATIONS.filter((m) => !verified.has(m.slug)).map((m) => m.slug);
+  if (unverified.length > 0) {
+    fail(`refusing to schedule cron for function(s) not verified deployed: ${unverified.join(', ')}`);
+    return false;
+  }
 
   const files = migrations.listRumenMigrations();
   const planned = [];
@@ -851,7 +1069,7 @@ async function applySchedule(projectRef, secrets, dryRun) {
 
   let client;
   try {
-    client = await pgRunner.connect(secrets.DATABASE_URL);
+    client = await (opts.pgConnect || pgRunner.connect)(secrets.DATABASE_URL);
   } catch (err) {
     fail(err.message);
     return false;
@@ -988,12 +1206,141 @@ ${llmLine}
 `);
 }
 
+// ── --only-functions: targeted deploy ──────────────────────────────────────
+// Deploy just the named bundled functions to an explicit, guarded project,
+// then verify each one is listed as deployed. Touches no database, sets no
+// Edge Function secrets, schedules nothing. Needs only the supabase CLI +
+// SUPABASE_ACCESS_TOKEN (or `supabase login`) — not secrets.env.
+async function runOnlyFunctions(flags, deps = {}) {
+  const projectRef = flags.projectRef;
+  const guard = (deps.guardTarget || guardTarget)({ targetRef: projectRef, flags });
+  printGuardResult(guard);
+  if (!guard.ok) return 12;
+
+  const bundled = migrations.listRumenFunctions();
+  const unknown = flags.onlyFunctions.filter((n) => !bundled.includes(n));
+  if (unknown.length > 0) {
+    process.stderr.write(`\n[init --rumen] unknown function(s): ${unknown.join(', ')}. Bundled: ${bundled.join(', ')}\n`);
+    return 3;
+  }
+
+  if (flags.onlyFunctions.includes('doctrine-scan')) {
+    process.stdout.write(
+      '\n  Note (doctrine-scan): it runs Phase A (DB-side detection) only unless the project has an\n' +
+      '  ANTHROPIC_API_KEY Edge Function secret. If that secret is set (project-wide — the full wizard\n' +
+      '  sets it for rumen-tick), Phase B synthesis sends memory content to a cloud LLM (Anthropic).\n' +
+      '  This command does not set or change any secret. Check with: supabase secrets list --project-ref ' + projectRef + '\n\n'
+    );
+  }
+
+  if (!flags.yes && !flags.dryRun) {
+    const go = await (deps.confirm || prompts.confirm)(`? Deploy ${flags.onlyFunctions.join(', ')} to project ${projectRef}?`);
+    if (!go) { process.stdout.write('Cancelled.\n'); return 0; }
+  }
+
+  const resolved = (deps.resolveRumenVersion || resolveRumenVersion)();
+  process.stdout.write(`→ Using rumen version: ${resolved.version} (from ${resolved.source})\n`);
+  if (resolved.warning) process.stderr.write(`  ! ${resolved.warning}\n`);
+
+  if (!deployFunctions(resolved.version, projectRef, flags.dryRun, { only: flags.onlyFunctions, runner: deps.runner })) return 6;
+  if (flags.dryRun) {
+    process.stdout.write('→ (dry-run) would verify the deployed function list. Nothing was deployed.\n');
+    return 0;
+  }
+  const v = await verifyDeployed(projectRef, flags.onlyFunctions, { listImpl: deps.listImpl });
+  if (!v.ok) return 13;
+  process.stdout.write(
+    `\nDeployed + verified: ${flags.onlyFunctions.join(', ')} on ${projectRef}.\n` +
+    'No cron was created or changed. Existing crons for these functions will reach them on their next run.\n'
+  );
+  return 0;
+}
+
+// ── --cleanup: remove rumen crons (+ optional Vault secrets) ───────────────
+async function runCleanup(flags, deps = {}) {
+  const projectRef = flags.projectRef;
+  const guard = (deps.guardTarget || guardTarget)({ targetRef: projectRef, flags });
+  printGuardResult(guard);
+  if (!guard.ok) return 12;
+
+  const secrets = deps.secrets || dotenv.readSecrets();
+  const dbUrl = secrets.DATABASE_URL;
+  if (!dbUrl) {
+    process.stderr.write('\n[init --rumen --cleanup] DATABASE_URL missing from ~/.termdeck/secrets.env — cannot connect.\n');
+    return 2;
+  }
+  const dbRef = rumenGuard.projectRefFromDatabaseUrl(dbUrl);
+  if (dbRef !== projectRef) {
+    process.stderr.write(
+      `\nREFUSED: DATABASE_URL points at project "${dbRef || 'unrecognized host'}" but --project-ref is "${projectRef}". ` +
+      'Nothing was changed. Point DATABASE_URL at the project you mean to clean up.\n'
+    );
+    return 12;
+  }
+
+  const statements = rumenGuard.buildCleanupSql({ includeVault: flags.includeVault });
+  process.stdout.write(`\nCleanup SQL for project ${projectRef} (exact statements):\n\n`);
+  for (const st of statements) process.stdout.write(`  ${st}\n`);
+  process.stdout.write('\n');
+
+  if (!flags.apply || flags.dryRun) {
+    process.stdout.write('Dry run (default) — nothing executed. Re-run with --apply to execute.\n');
+    return 0;
+  }
+
+  const typed = await (deps.ask || prompts.ask)(`Type the project ref (${projectRef}) to execute the SQL above: `);
+  if (String(typed || '').trim() !== projectRef) {
+    process.stdout.write('Ref did not match — cancelled, nothing executed.\n');
+    return 0;
+  }
+
+  let client;
+  try {
+    client = await (deps.pgConnect || pgRunner.connect)(dbUrl);
+  } catch (err) {
+    process.stderr.write(`\n[init --rumen --cleanup] connect failed: ${err.message}\n`);
+    return 2;
+  }
+  try {
+    await client.query('begin');
+    for (const st of statements) await client.query(st);
+    await client.query('commit');
+    const left = await client.query(
+      'select jobname from cron.job where jobname = any($1::text[])',
+      [rumenGuard.RUMEN_CRON_JOBS.map((j) => j.jobname)]
+    );
+    const remaining = ((left && left.rows) || []).map((r) => r.jobname);
+    if (remaining.length > 0) {
+      process.stderr.write(`\n[init --rumen --cleanup] still present after cleanup: ${remaining.join(', ')}\n`);
+      return 14;
+    }
+    process.stdout.write(`✓ Rumen cron jobs removed from ${projectRef}${flags.includeVault ? ' (and the two rumen Vault secrets)' : ''}.\n`);
+    return 0;
+  } catch (err) {
+    try { await client.query('rollback'); } catch (rbErr) { process.stderr.write(`[init --rumen --cleanup] rollback failed: ${rbErr.message}\n`); }
+    process.stderr.write(`\n[init --rumen --cleanup] failed, rolled back: ${err.message}\n`);
+    return 14;
+  } finally {
+    try { await client.end(); } catch (_err) { /* ignore */ }
+  }
+}
+
 async function main(argv) {
   const flags = parseFlags(argv || []);
   if (flags.help) {
     process.stdout.write(HELP);
     return 0;
   }
+  if (flags.errors.length > 0) {
+    process.stderr.write(`\n[init --rumen] ${flags.errors.join('; ')}\nRun \`termdeck init --rumen --help\` for usage.\n`);
+    return 3;
+  }
+  if (flags.projectRef && !rumenGuard.isValidProjectRef(flags.projectRef)) {
+    process.stderr.write(`\n[init --rumen] --project-ref ${JSON.stringify(flags.projectRef)} is not a valid 20-character Supabase project ref.\n`);
+    return 3;
+  }
+  if (flags.onlyFunctions) return runOnlyFunctions(flags);
+  if (flags.cleanup) return runCleanup(flags);
 
   printBanner();
 
@@ -1009,6 +1356,27 @@ async function main(argv) {
     process.stderr.write(`\n[init --rumen] ${err.message}\n`);
     return 3;
   }
+
+  // supabase-cron-fixes 2026-12-08 — hard project guard, BEFORE any write.
+  // --yes skips the Y/n prompt below, never this.
+  if (flags.projectRef && flags.projectRef !== projectRef) {
+    process.stderr.write(
+      `\nREFUSED: --project-ref "${flags.projectRef}" does not match SUPABASE_URL's project "${projectRef}" ` +
+      '(~/.termdeck/secrets.env). Nothing was changed.\n'
+    );
+    return 12;
+  }
+  const dbRef = rumenGuard.projectRefFromDatabaseUrl(secrets.DATABASE_URL);
+  if (dbRef && dbRef !== projectRef) {
+    process.stderr.write(
+      `\nREFUSED: DATABASE_URL points at project "${dbRef}" but SUPABASE_URL is project "${projectRef}". ` +
+      'The wizard would write tables/crons into one project and deploy functions to another. Nothing was changed.\n'
+    );
+    return 12;
+  }
+  const guard = guardTarget({ targetRef: projectRef, flags });
+  printGuardResult(guard);
+  if (!guard.ok) return 12;
 
   if (!flags.yes) {
     // Sprint 56 (T1 Cell 13b) — dry-run-aware annotation parity. The
@@ -1082,7 +1450,7 @@ async function main(argv) {
   // actually live on the user's project. Non-blocking on failure (probe
   // errors get logged inline; main flow continues).
   if (!flags.dryRun) {
-    await runRumenAudit(projectRef, secrets, flags.dryRun);
+    await runRumenAudit(projectRef, secrets, flags.dryRun, guard);
   }
 
   if (!(await applyRumenTables(secrets, flags.dryRun))) return 5;
@@ -1106,7 +1474,20 @@ async function main(argv) {
   if (!setFunctionSecrets(secrets, flags.dryRun)) return 7;
   if (!(await testFunction(projectRef, secrets, flags.dryRun))) return 8;
   if (!flags.skipSchedule) {
-    if (!(await applySchedule(projectRef, secrets, flags.dryRun))) return 9;
+    // supabase-cron-fixes 2026-12-08: deploy -> verify -> smoke -> schedule.
+    // Every function that gets a cron must be in the deployed function list
+    // and answer something other than 404 before its cron is created.
+    let verifiedSlugs = [];
+    if (!flags.dryRun) {
+      const v = await verifyDeployed(projectRef, SCHEDULED_FUNCTIONS);
+      if (!v.ok) return 13;
+      for (const slug of SCHEDULED_FUNCTIONS.filter((x) => x !== 'rumen-tick')) {
+        const smoke = await smokeTestFunction(projectRef, secrets, slug);
+        if (!smoke.ok) return 8;
+      }
+      verifiedSlugs = v.verified;
+    }
+    if (!(await applySchedule(projectRef, secrets, flags.dryRun, { verifiedSlugs }))) return 9;
     // v0.6.9: post-write outcome verification. Confirms cron.job has the
     // active rumen-tick row. Doesn't poll for the first 15-min tick — that's
     // too long for an interactive wizard — but tells the user the exact
@@ -1151,3 +1532,13 @@ module.exports._setFunctionSecrets = setFunctionSecrets;
 module.exports._vaultSqlEditorUrl = vaultSqlEditorUrl;
 module.exports._ensureVaultSecrets = ensureVaultSecrets;
 module.exports._promptGraphLlmClassify = promptGraphLlmClassify;
+// supabase-cron-fixes 2026-12-08 test surface.
+module.exports._parseFlags = parseFlags;
+module.exports._HELP = HELP;
+module.exports._guardTarget = guardTarget;
+module.exports._verifyDeployed = verifyDeployed;
+module.exports._smokeTestFunction = smokeTestFunction;
+module.exports._applySchedule = applySchedule;
+module.exports._runOnlyFunctions = runOnlyFunctions;
+module.exports._runCleanup = runCleanup;
+module.exports._SCHEDULED_FUNCTIONS = SCHEDULED_FUNCTIONS;

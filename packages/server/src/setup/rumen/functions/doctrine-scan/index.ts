@@ -43,7 +43,7 @@ import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 // @ts-ignore  npm specifier resolved at runtime. Version is stamped at
 // publish/deploy time by ORCH at sprint close — must be >= 0.7.0, the first
 // version exporting runDoctrineScan.
-import { runDoctrineScan, createPoolFromUrl } from 'npm:@jhizzard/rumen@0.7.0';
+import { runDoctrineScan, createPoolFromUrl } from 'npm:@jhizzard/rumen@__RUMEN_VERSION__';
 
 // @ts-ignore  Deno global available at runtime.
 declare const Deno: { env: { get: (k: string) => string | undefined } };

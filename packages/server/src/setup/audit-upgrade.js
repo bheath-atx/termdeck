@@ -46,6 +46,7 @@ const { spawnSync } = require('child_process');
 
 const migrations = require('./migrations');
 const { applyTemplating } = require('./migration-templating');
+const rumenGuard = require('./rumen-guard');
 
 // Probe → apply mapping. Order matters: dependencies (e.g., M-013 audit
 // columns) come after the tables they touch. Cron schedule probes go last
@@ -193,7 +194,8 @@ const PROBES = Object.freeze([
     templated: true,
     probeSql:
       "select 1 as present from cron.job where jobname = 'rumen-tick' limit 1",
-    presentWhen: 'rowReturned'
+    presentWhen: 'rowReturned',
+    cronFor: 'rumen-tick'
   },
   {
     name: 'graph-inference-tick cron schedule',
@@ -202,7 +204,8 @@ const PROBES = Object.freeze([
     templated: true,
     probeSql:
       "select 1 as present from cron.job where jobname = 'graph-inference-tick' limit 1",
-    presentWhen: 'rowReturned'
+    presentWhen: 'rowReturned',
+    cronFor: 'graph-inference'
   },
   {
     // Sprint 79 T3 — doctrine-scan cron (03:30 UTC, after graph-inference's
@@ -215,7 +218,8 @@ const PROBES = Object.freeze([
     templated: true,
     probeSql:
       "select 1 as present from cron.job where jobname = 'doctrine-scan' limit 1",
-    presentWhen: 'rowReturned'
+    presentWhen: 'rowReturned',
+    cronFor: 'doctrine-scan'
   },
   // Sprint 51.6 T3 — Brad's Bug D: function-existence probes (cron schedule
   // checks for jobname presence) are not enough. The deployed Edge Function
@@ -607,16 +611,39 @@ async function applyOne(pgClient, target, files, { projectRef, readFileImpl }) {
 // come back present. All shipped migrations are themselves idempotent
 // (ADD COLUMN IF NOT EXISTS, CREATE INDEX IF NOT EXISTS,
 // cron.unschedule + cron.schedule, GRANT … TO service_role).
+//
+// supabase-cron-fixes 2026-12-08 (INSTALLER-PITFALLS ledger #22) additions:
+//   projectGuard   — { ok, errors[] } from rumen-guard.resolveProjectGuard.
+//                    Every rumen-kind APPLY requires guard.ok === true; a
+//                    missing guard is treated as a failed guard (fail closed).
+//                    Mnestra-kind applies are unaffected.
+//   deferCronApply — when true, absent cron schedules are neither applied
+//                    nor flagged (the full `init --rumen` flow schedules them
+//                    itself AFTER deploy + verify). Present crons are still
+//                    checked against the deployed function list.
+//   _listFunctions — async () => { ok, slugs[], error } test seam; defaults
+//                    to rumen-guard.listDeployedFunctions(projectRef).
+//
+// Cron probes (targets with `cronFor`) never create a cron whose function is
+// not verified deployed, and a PRESENT cron whose function is missing is a
+// RED `blocking[]` finding (not a yellow skipped[] hint): pg_net POSTs to a
+// 404 every run while cron.job_run_details reports "succeeded".
+//
+// Result gains `blocking: Array<{ name, reason }>` and `ok` (true when there
+// are no blocking findings and no errors).
 async function auditUpgrade({
   pgClient,
   projectRef,
   dryRun = false,
   probes,
+  projectGuard,
+  deferCronApply = false,
   _migrations,
   _fetch,
   _npmView,
   _readFile,
-  _repoRoot
+  _repoRoot,
+  _listFunctions
 } = {}) {
   if (!pgClient || typeof pgClient.query !== 'function') {
     throw new Error('auditUpgrade: pgClient with .query() is required');
@@ -635,6 +662,25 @@ async function auditUpgrade({
   const applied = [];
   const skipped = [];
   const errors = [];
+  const blocking = [];
+
+  const guardOk = Boolean(projectGuard && projectGuard.ok === true);
+  const guardReason = projectGuard && Array.isArray(projectGuard.errors) && projectGuard.errors.length
+    ? projectGuard.errors.join(' | ')
+    : 'no project guard supplied (rumen applies require a verified pin/allowlist match)';
+
+  // Lazily list deployed functions once, only if a cron probe needs it.
+  let listingPromise = null;
+  const getListing = () => {
+    if (!listingPromise) {
+      listingPromise = Promise.resolve().then(() => (
+        typeof _listFunctions === 'function'
+          ? _listFunctions()
+          : rumenGuard.listDeployedFunctions({ projectRef, fetchImpl: _fetch })
+      )).catch((err) => ({ ok: false, slugs: [], error: err && err.message ? err.message : String(err) }));
+    }
+    return listingPromise;
+  };
 
   for (const target of targets) {
     probed.push(target.name);
@@ -645,6 +691,58 @@ async function auditUpgrade({
       readFileImpl: _readFile,
       repoRoot: _repoRoot
     });
+
+    if (target.cronFor) {
+      if (probeResult.present) {
+        const listing = await getListing();
+        const deployed = listing && listing.ok ? new Set(listing.slugs) : null;
+        present.push(target.name);
+        if (deployed && !deployed.has(target.cronFor)) {
+          blocking.push({
+            name: target.name,
+            reason:
+              `cron exists but function "${target.cronFor}" is NOT deployed — pg_net gets HTTP 404 on every run ` +
+              `(cron.job_run_details still says "succeeded"). Deploy it: termdeck init --rumen --only-functions ` +
+              `${target.cronFor} --project-ref ${projectRef || '<ref>'}  — or remove the cron: termdeck init --rumen --cleanup`
+          });
+        } else if (!deployed) {
+          skipped.push({
+            name: target.name,
+            reason: `cron present but could not verify function "${target.cronFor}" is deployed: ${listing && listing.error ? listing.error : 'unknown'}`
+          });
+        }
+        continue;
+      }
+      missing.push(target.name);
+      if (dryRun || deferCronApply) continue;
+      if (!guardOk) {
+        blocking.push({ name: target.name, reason: `not applied — ${guardReason}` });
+        continue;
+      }
+      const listing = await getListing();
+      if (!listing || !listing.ok) {
+        blocking.push({
+          name: target.name,
+          reason: `not applied — could not verify function "${target.cronFor}" is deployed (${listing && listing.error ? listing.error : 'unknown'}). A cron is never created for an unverified function.`
+        });
+        continue;
+      }
+      if (!listing.slugs.includes(target.cronFor)) {
+        blocking.push({
+          name: target.name,
+          reason: `not applied — function "${target.cronFor}" is not deployed. Deploy first (termdeck init --rumen --only-functions ${target.cronFor} --project-ref ${projectRef || '<ref>'}), then re-run.`
+        });
+        continue;
+      }
+      try {
+        await applyOne(pgClient, target, rumenFiles, { projectRef, readFileImpl: mig.readFile });
+        applied.push(target.name);
+      } catch (err) {
+        errors.push({ name: target.name, error: err && err.message ? err.message : String(err) });
+      }
+      continue;
+    }
+
     if (probeResult.present) {
       present.push(target.name);
       continue;
@@ -670,6 +768,11 @@ async function auditUpgrade({
 
     if (dryRun) continue;
 
+    if (target.kind === 'rumen' && !guardOk) {
+      blocking.push({ name: target.name, reason: `not applied — ${guardReason}` });
+      continue;
+    }
+
     const files = target.kind === 'rumen' ? rumenFiles : mnestraFiles;
 
     try {
@@ -694,7 +797,8 @@ async function auditUpgrade({
   // attempt (e.g., when projectRef is missing for a templated migration we
   // currently let applyTemplating throw → errors[]; future versions may
   // pre-skip those into skipped[]).
-  return { probed, present, missing, applied, skipped, errors };
+  const ok = blocking.length === 0 && errors.length === 0;
+  return { ok, probed, present, missing, applied, skipped, errors, blocking };
 }
 
 module.exports = {

@@ -601,6 +601,95 @@ async function checkDoctrineProposedStale(config, options) {
   }
 }
 
+// supabase-cron-fixes 2026-12-08 (INSTALLER-PITFALLS ledger #22) — orphan
+// cron detection. For every cron.job that net.http_post's to
+// /functions/v1/<slug>, flag it when <slug> is not in the project's deployed
+// function list (Management API, needs SUPABASE_ACCESS_TOKEN) or when the
+// URL targets a different project. Without a token, falls back to counting
+// the gateway's "function not found" 404s in net._http_response (24h).
+// cron.job_run_details is deliberately ignored: pg_net is async, so a cron
+// whose every POST 404s still reports "succeeded" there.
+//
+// WARN (not REQUIRED): a project without rumen crons is healthy, and an
+// orphan cron does not break TermDeck itself — but the detail names the
+// exact jobs so the operator can deploy or unschedule.
+const ORPHAN_LISTING_TTL_MS = 10 * 60 * 1000;
+let _orphanListingCache = null; // { ref, at, listing }
+
+function summarizeOrphanResult(r) {
+  if (!r || !r.ok) {
+    return { status: 'warn', why: (r && r.error) || 'cron.job unreadable' };
+  }
+  if (r.orphans.length > 0) {
+    const list = r.orphans.map((o) => `${o.jobname} -> ${o.slug}: ${o.reason}`).join('; ');
+    return {
+      status: 'warn',
+      why: `${r.orphans.length} cron job(s) call an Edge Function that is not deployed — ${list}. ` +
+        'Deploy: termdeck init --rumen --only-functions <slug> --project-ref <ref>; or remove: termdeck init --rumen --cleanup --project-ref <ref>'
+    };
+  }
+  if (r.unverified.length > 0 && r.gateway404s && r.gateway404s > 0) {
+    return {
+      status: 'warn',
+      why: `${r.gateway404s} "function not found" HTTP 404 response(s) in net._http_response in the last 24h; ` +
+        `cron jobs calling Edge Functions: ${r.unverified.map((u) => `${u.jobname} -> ${u.slug}`).join(', ')}. ` +
+        'Set SUPABASE_ACCESS_TOKEN so the deployed-function list can name the orphan.'
+    };
+  }
+  return { status: 'pass' };
+}
+
+async function checkOrphanCrons(config, options) {
+  const NAME = 'rumen-orphan-crons';
+  if (options && typeof options._orphanCronProbe === 'function') {
+    try {
+      const r = await options._orphanCronProbe();
+      const sum = summarizeOrphanResult(r);
+      if (sum.status === 'pass') return passCheck(NAME);
+      return warnCheck(NAME, CATEGORIES.DEPENDENCY_DOWN, sum.why);
+    } catch (err) {
+      return warnCheck(NAME, classifyDbFailure(err), err && err.message ? err.message : String(err));
+    }
+  }
+  const dbUrl = (config && config.rag && config.rag.databaseUrl) || process.env.DATABASE_URL;
+  if (!dbUrl) return warnCheck(NAME, CATEGORIES.INIT_FAILED, 'DATABASE_URL not set');
+  const rumenGuard = require('./setup/rumen-guard');
+  let projectRef = rumenGuard.projectRefFromDatabaseUrl(dbUrl);
+  if (!projectRef && process.env.SUPABASE_URL) {
+    const m = String(process.env.SUPABASE_URL).match(/^https?:\/\/([a-z0-9]{20})\.supabase\.(co|in)/);
+    if (m) projectRef = m[1];
+  }
+
+  let listing = { ok: false, slugs: [], error: 'project ref unknown' };
+  if (projectRef) {
+    if (_orphanListingCache && _orphanListingCache.ref === projectRef &&
+        (Date.now() - _orphanListingCache.at) < ORPHAN_LISTING_TTL_MS) {
+      listing = _orphanListingCache.listing;
+    } else {
+      // Management API only — never spawn the supabase CLI from a 30s poll.
+      listing = await rumenGuard.listDeployedFunctions({ projectRef, allowCli: false });
+      _orphanListingCache = { ref: projectRef, at: Date.now(), listing };
+    }
+  }
+
+  let pg;
+  try { pg = require('pg'); } catch (_e) { pg = null; }
+  if (!pg) return warnCheck(NAME, CATEGORIES.INIT_FAILED, 'pg module not installed');
+  const client = new pg.Client({ connectionString: dbUrl, connectionTimeoutMillis: 3000 });
+  try {
+    await client.connect();
+    const r = await rumenGuard.findOrphanCrons({ pgClient: client, projectRef, listing });
+    if (!r.ok && /does not exist/i.test(r.error || '')) return passCheck(NAME); // no pg_cron → no crons
+    const sum = summarizeOrphanResult(r);
+    if (sum.status === 'pass') return passCheck(NAME);
+    return warnCheck(NAME, r.ok ? CATEGORIES.DEPENDENCY_DOWN : classifyDbFailure(r), sum.why);
+  } catch (err) {
+    return warnCheck(NAME, classifyDbFailure(err), (err && err.message ? err.message : String(err)) + directEndpointSuffix(dbUrl));
+  } finally {
+    try { await client.end(); } catch (_e) { /* ignore */ }
+  }
+}
+
 // ── Aggregator ──────────────────────────────────────────────────────────────
 
 async function getFullHealth(config = {}, options = {}) {
@@ -719,6 +808,17 @@ async function getFullHealth(config = {}, options = {}) {
   }
   checks.push(doctrineProposed);
 
+  // 12. Orphan cron → undeployed Edge Function (warn) — supabase-cron-fixes 2026-12-08
+  let orphanCrons;
+  try {
+    if (throwIn === 'rumen-orphan-crons') throw synth('rumen-orphan-crons');
+    orphanCrons = await checkOrphanCrons(config, options);
+  }
+  catch (err) {
+    orphanCrons = warnCheck('rumen-orphan-crons', classifyDbFailure(err), err && err.message ? err.message : String(err));
+  }
+  checks.push(orphanCrons);
+
   const ok = checks
     .filter((c) => REQUIRED_CHECKS.has(c.name))
     .every((c) => c.status === 'pass');
@@ -740,6 +840,7 @@ async function getFullHealth(config = {}, options = {}) {
 function _resetCache() {
   _cache = null;
   _cachedAt = 0;
+  _orphanListingCache = null;
 }
 
 // Sprint 63 T3 §3.2 — clear the init-failed log-once memory so each test
@@ -757,4 +858,6 @@ module.exports = {
   classifyDbFailure,
   _resetCache,
   _resetInitLogged,
+  _checkOrphanCrons: checkOrphanCrons,
+  _summarizeOrphanResult: summarizeOrphanResult,
 };

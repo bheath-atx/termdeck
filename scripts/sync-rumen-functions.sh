@@ -72,6 +72,24 @@ for fn_path in "$SRC_DIR"/*/; do
   # functions deploy rumen-tick`. TermDeck's bundled copy needs both the
   # placeholder (for runtime substitution by `init-rumen.js`) and the comment
   # (so a future maintainer reading the file in this repo understands why).
+  # doctrine-scan: same `__RUMEN_VERSION__` placeholder contract as rumen-tick
+  # (init-rumen.js FUNCTIONS_WITH_VERSION_PLACEHOLDER). Sprint 81's re-sync
+  # copied the rumen repo's concrete `@0.7.0` pin verbatim, which made
+  # stageRumenFunctions() throw and aborted every full `init --rumen` deploy
+  # AFTER audit-upgrade had already created the doctrine-scan cron
+  # (supabase-cron-fixes 2026-12-08, INSTALLER-PITFALLS ledger #22).
+  if [[ "$fn_name" == "doctrine-scan" ]]; then
+    node -e '
+const fs = require("fs");
+const p = process.argv[1];
+let src = fs.readFileSync(p, "utf-8");
+src = src.replace(/npm:@jhizzard\/rumen@(?:[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*|__RUMEN_VERSION__)/g, "npm:@jhizzard/rumen@__RUMEN_VERSION__");
+fs.writeFileSync(p, src);
+if (!src.includes("__RUMEN_VERSION__")) { console.error("ERROR: __RUMEN_VERSION__ placeholder missing after rewrite"); process.exit(2); }
+' "$fn_dest/index.ts"
+    echo "    ✓ placeholder restored in $fn_name/index.ts"
+  fi
+
   if [[ "$fn_name" == "rumen-tick" ]]; then
     index_ts="$fn_dest/index.ts"
     if [[ ! -f "$index_ts" ]]; then

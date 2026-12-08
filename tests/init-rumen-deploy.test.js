@@ -39,13 +39,15 @@ function loadMigrations() {
 
 // ── Lowest-level invariant: both function sources are bundled on disk ──────
 
-test('bundled rumen functions directory contains all four shipped functions', () => {
+test('bundled rumen functions directory contains all six shipped functions', () => {
   const subdirs = fs.readdirSync(BUNDLED_FNS_DIR)
     .filter((name) => fs.statSync(path.join(BUNDLED_FNS_DIR, name)).isDirectory())
     .sort();
   // Sprint 79 T3 added doctrine-scan; Sprint 76 added inbox-promote (was
-  // already bundled, just never had a dedicated assertion here).
-  assert.deepEqual(subdirs, ['doctrine-scan', 'graph-inference', 'inbox-promote', 'rumen-tick'],
+  // already bundled, just never had a dedicated assertion here). Sprint 81
+  // added rumen-reinforce, Sprint 84 rumen-extract-sweep (list updated
+  // 2026-12-08 supabase-cron-fixes).
+  assert.deepEqual(subdirs, ['doctrine-scan', 'graph-inference', 'inbox-promote', 'rumen-extract-sweep', 'rumen-reinforce', 'rumen-tick'],
     'Sprint 43 T3 bundled the first two; if this fails after adding/removing a function, scripts/sync-rumen-functions.sh may not have run, or this list needs updating alongside it');
 });
 
@@ -73,9 +75,9 @@ test('doctrine-scan/index.ts contains the __RUMEN_VERSION__ placeholder (Sprint 
 
 // ── migrations.js exports — bundled-first resolution + listRumenFunctions ──
 
-test('listRumenFunctions() returns all four function names in lexical order', () => {
+test('listRumenFunctions() returns all six function names in lexical order', () => {
   const m = loadMigrations();
-  assert.deepEqual(m.listRumenFunctions(), ['doctrine-scan', 'graph-inference', 'inbox-promote', 'rumen-tick']);
+  assert.deepEqual(m.listRumenFunctions(), ['doctrine-scan', 'graph-inference', 'inbox-promote', 'rumen-extract-sweep', 'rumen-reinforce', 'rumen-tick']);
 });
 
 test('rumenFunctionsRoot() resolves to the bundled directory under packages/server/src/setup', () => {
