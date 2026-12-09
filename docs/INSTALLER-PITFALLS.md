@@ -212,6 +212,11 @@ Each entry: incident date, version(s) involved, symptom, root cause, fix, failur
     - A present cron whose function cannot be verified (listing unavailable) is `blocking[]`, not `skipped[]`. The wizard re-audits after deploy (also with `--skip-schedule`) and exits 15 on any unresolved RED finding.
     - `--cleanup --include-vault` deletes a rumen Vault secret only when no surviving `cron.job` command references it (checked inside the transaction); retained secrets are reported.
     - Orphan detection parses every `/functions/v1/<slug>` target per command, including templated hosts (`current_setting(...) || '/functions/v1/x'`); unparseable `net.http_post` crons are surfaced as unverified. Health/doctor report gateway 404s independently of listing success (project-wide, unattributed) and report missing evidence as warn/UNKNOWN, never pass.
+  - Codex review r2 hardening:
+    - Vault retention also matches secret **ids**, wrapper functions (`pg_proc` bodies outside system schemas), and conservatively keeps every rumen secret while a surviving cron reads Vault through a lookup that cannot be resolved. Verified against a real Postgres (`tests/rumen-cleanup-vault-pg.test.js`, opt-in via `RUMEN_CLEANUP_TEST_PG`).
+    - An unreadable cron probe (permission denied, no pg_cron) is `blocking[]`, never "missing"; the wizard fails on audit `ok=false` or `errors[]` as well as on blockers.
+    - Database identity comes from node-postgres's effective connection parameters; any destination/identity override in the query string (`host`, `hostaddr`, `port`, `user`, `service`, `dbname`, ...) is refused (wizard and `--cleanup`).
+    - Orphan detection parses per HTTP call; a call whose whole URL is computed at runtime is UNKNOWN, never dropped.
 - **Status:** Fixed in branch `fix/rumen-installer-orphan-crons`. The live cleanup of the three projects is separate and needs Brad's approval (sprint `LIVE-SQL-0*`).
 - **Class:** **P — Orphaned execution surface** (new); **I — Silent no-op** (compounding); **O** (deploy step not reached).
 

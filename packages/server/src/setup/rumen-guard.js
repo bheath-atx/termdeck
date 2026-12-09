@@ -191,23 +191,72 @@ function formatGuardRefusal(guard) {
   ].join('\n');
 }
 
-// Extract the project ref a DATABASE_URL points at (direct endpoint host
-// db.<ref>.supabase.co, or Shared Pooler user postgres.<ref>). null when the
-// URL is not a recognizable Supabase URL.
-function projectRefFromDatabaseUrl(url) {
-  if (!url || typeof url !== 'string') return null;
-  let u;
-  try { u = new URL(url.trim().replace(/^["']|["']$/g, '')); } catch (_err) { return null; }
-  const host = u.hostname.toLowerCase();
-  const direct = host.match(/^db\.([a-z0-9]{20})\.supabase\.(co|in)$/);
-  if (direct) return direct[1];
-  if (host.endsWith('.pooler.supabase.com')) {
-    let user = u.username;
-    try { user = decodeURIComponent(user); } catch (_err) { /* keep raw */ }
-    const m = user.match(/^[^.]+\.([a-z0-9]{20})$/);
-    if (m) return m[1];
+// Codex r2 #3: identity comes from the EFFECTIVE connection parameters as
+// node-postgres resolves them (pg.Client.connectionParameters — the same
+// parser pg-runner's connect() uses), not from URL.hostname/username. Query
+// strings can override the destination (?host=, ?user=, ?port=, ...), so any
+// destination/identity override is refused outright, and the effective host
+// and user must agree with each other.
+const DESTINATION_OVERRIDE_PARAMS = ['host', 'hostaddr', 'port', 'user', 'service', 'servicefile', 'dbname'];
+
+function cleanDbUrl(url) {
+  return String(url).trim().replace(/^["']|["']$/g, '');
+}
+
+function effectiveConnectionParams(url, { _pg } = {}) {
+  let pg = _pg;
+  if (!pg) {
+    try { pg = require('pg'); } catch (err) { return { error: `pg module unavailable: ${err.message}` }; }
   }
-  return null;
+  try {
+    const c = new pg.Client({ connectionString: url });
+    const p = c.connectionParameters || {};
+    return { host: p.host, user: p.user, port: p.port, database: p.database };
+  } catch (err) {
+    return { error: `unparseable connection string: ${err.message}` };
+  }
+}
+
+// Returns { ref, host, user, reason }. ref is null whenever the target
+// project cannot be established with certainty; reason says why.
+function databaseIdentity(url, opts = {}) {
+  if (!url || typeof url !== 'string' || !url.trim()) return { ref: null, reason: 'DATABASE_URL is empty' };
+  const raw = cleanDbUrl(url);
+  let u;
+  try { u = new URL(raw); } catch (_err) { return { ref: null, reason: 'DATABASE_URL is not a URL' }; }
+  if (!/^postgres(ql)?:$/.test(u.protocol)) return { ref: null, reason: `unsupported scheme ${u.protocol}` };
+  const overrides = [...new Set([...u.searchParams.keys()].map((k) => k.toLowerCase()))]
+    .filter((k) => DESTINATION_OVERRIDE_PARAMS.includes(k));
+  if (overrides.length) {
+    return { ref: null, reason: `DATABASE_URL query string overrides the connection destination/identity (${overrides.join(', ')}) — refusing; remove the override` };
+  }
+  const eff = effectiveConnectionParams(raw, opts);
+  if (eff.error) return { ref: null, reason: eff.error };
+  const host = String(eff.host || '').toLowerCase();
+  const user = String(eff.user || '');
+  if (!host || host.startsWith('/')) return { ref: null, host, user, reason: `effective host "${host || '(none)'}" is not a Supabase endpoint` };
+  // The literal URL host must be the effective host (no driver-side rewrite).
+  if (u.hostname.toLowerCase() !== host) {
+    return { ref: null, host, user, reason: `URL host "${u.hostname}" differs from the effective host "${host}"` };
+  }
+  const direct = host.match(/^db\.([a-z0-9]{20})\.supabase\.(co|in)$/);
+  const userRef = (user.match(/^[^.]+\.([a-z0-9]{20})$/) || [])[1] || null;
+  if (direct) {
+    if (userRef && userRef !== direct[1]) {
+      return { ref: null, host, user, reason: `host is project "${direct[1]}" but user names project "${userRef}"` };
+    }
+    return { ref: direct[1], host, user };
+  }
+  if (/^[a-z0-9-]+\.pooler\.supabase\.com$/.test(host)) {
+    if (userRef) return { ref: userRef, host, user };
+    return { ref: null, host, user, reason: 'Shared Pooler URL without a postgres.<ref> user' };
+  }
+  return { ref: null, host, user, reason: `effective host "${host}" is not a recognizable Supabase endpoint` };
+}
+
+// Back-compat wrapper: the project ref, or null when it cannot be established.
+function projectRefFromDatabaseUrl(url, opts) {
+  return databaseIdentity(url, opts).ref;
 }
 
 // ── Deployed function listing ──────────────────────────────────────────────
@@ -303,28 +352,53 @@ const FUNCTION_URL_RE = /https?:\/\/([a-z0-9]+)\.supabase\.(?:co|in)\/functions\
 const FUNCTION_PATH_RE_G = /\/functions\/v1\/([A-Za-z0-9_-]+)/g;
 const LITERAL_HOST_BEFORE_RE = /https?:\/\/([a-z0-9]+)\.supabase\.(?:co|in)$/;
 
-// Every Edge Function target in a cron command (Codex r1 #6). A command may
-// POST to several functions, and the URL may be templated, e.g.
-//   url := current_setting('app.settings.supabase_url') || '/functions/v1/doctrine-scan'
-// Returns [{ slug, ref, templated }]: ref is the literal project ref when the
-// host is spelled out, null when the host is built at runtime (templated).
-function parseCronFunctionTargets(command) {
-  if (!command || typeof command !== 'string') return [];
-  if (!/net\.http_post/i.test(command)) return [];
-  const out = [];
-  const seen = new Set();
-  FUNCTION_PATH_RE_G.lastIndex = 0;
+const HTTP_CALL_RE_G = /\bhttp_(post|get|delete|put|patch)\s*\(/gi; // pg_net net.http_* and pgsql-http http_*
+const LITERAL_URL_RE_G = /'(https?:\/\/[^']*)'/gi;
+
+// Codex r1 #6 / r2 #4: parse a cron command per HTTP call. Each
+// [net.]http_{post,get,delete,put,patch}( call is one segment (up to the next).
+// A segment is
+//   - one or more Edge Function targets when it contains /functions/v1/<slug>
+//     (literal host → ref; host built at runtime → ref null, templated),
+//   - positively classified as non-Edge-Function only when it contains a
+//     literal http(s) URL and no /functions/v1/ path,
+//   - otherwise UNRESOLVED (whole URL computed at runtime, e.g.
+//     url := current_setting('app.fn_url')) — never silently dropped.
+// Returns { calls, targets: [{ slug, ref, templated }], unresolved, external }.
+function parseCronHttpCalls(command) {
+  const out = { calls: 0, targets: [], unresolved: 0, external: 0 };
+  if (!command || typeof command !== 'string') return out;
+  const starts = [];
+  HTTP_CALL_RE_G.lastIndex = 0;
   let m;
-  while ((m = FUNCTION_PATH_RE_G.exec(command)) !== null) {
-    const before = command.slice(0, m.index);
-    const host = before.match(LITERAL_HOST_BEFORE_RE);
-    const ref = host ? host[1] : null;
-    const key = `${ref || '?'}/${m[1]}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ slug: m[1], ref, templated: !host });
+  while ((m = HTTP_CALL_RE_G.exec(command)) !== null) starts.push(m.index);
+  out.calls = starts.length;
+  const seen = new Set();
+  for (let i = 0; i < starts.length; i++) {
+    const seg = command.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : command.length);
+    let found = 0;
+    FUNCTION_PATH_RE_G.lastIndex = 0;
+    let f;
+    while ((f = FUNCTION_PATH_RE_G.exec(seg)) !== null) {
+      found++;
+      const host = seg.slice(0, f.index).match(LITERAL_HOST_BEFORE_RE);
+      const ref = host ? host[1] : null;
+      const key = `${ref || '?'}/${f[1]}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.targets.push({ slug: f[1], ref, templated: !host });
+    }
+    if (found > 0) continue;
+    LITERAL_URL_RE_G.lastIndex = 0;
+    if (LITERAL_URL_RE_G.test(seg)) out.external++;
+    else out.unresolved++;
   }
   return out;
+}
+
+// Every Edge Function target in a cron command (see parseCronHttpCalls).
+function parseCronFunctionTargets(command) {
+  return parseCronHttpCalls(command).targets;
 }
 
 // Back-compat: first literal target only.
@@ -353,7 +427,7 @@ async function findOrphanCrons({ pgClient, projectRef, listing }) {
   try {
     const r = await pgClient.query(
       "select jobid, jobname, active, command from cron.job " +
-      "where command ilike '%/functions/v1/%' or command ilike '%net.http_post%' order by jobname"
+      "where command ilike '%/functions/v1/%' or command ~* 'http_(post|get|delete|put|patch)\\s*\\(' order by jobname"
     );
     rows = (r && r.rows) || [];
   } catch (err) {
@@ -364,21 +438,27 @@ async function findOrphanCrons({ pgClient, projectRef, listing }) {
   const unverified = [];
   for (const row of rows) {
     const command = String(row.command || '');
-    const targets = parseCronFunctionTargets(command);
-    if (targets.length === 0) {
-      // Calls pg_net (or mentions /functions/v1/) but no parseable function
-      // path — e.g. the whole URL comes from a setting. Surface, never drop.
-      if (/\/functions\/v1\//i.test(command) || /supabase\.(co|in)|functions/i.test(command)) {
-        unverified.push({
-          jobname: row.jobname,
-          slug: null,
-          reason: 'calls net.http_post but the Edge Function URL could not be parsed (built at runtime?) — verify by hand'
-        });
-      }
+    const parsed = parseCronHttpCalls(command);
+    for (const t of parsed.targets) {
+      crons.push({ jobname: row.jobname, jobid: row.jobid, active: row.active, ref: t.ref, slug: t.slug, templated: t.templated });
+    }
+    if (parsed.calls === 0) {
+      // Mentions an Edge Function path but no recognizable HTTP call (e.g. a
+      // wrapper function): cannot be classified → UNKNOWN, never dropped.
+      unverified.push({
+        jobname: row.jobname,
+        slug: null,
+        reason: 'mentions /functions/v1/ but makes no recognizable http_* call (wrapper function?) — verify by hand'
+      });
       continue;
     }
-    for (const t of targets) {
-      crons.push({ jobname: row.jobname, jobid: row.jobid, active: row.active, ref: t.ref, slug: t.slug, templated: t.templated });
+    if (parsed.unresolved > 0) {
+      // Whole URL built at runtime: cannot be classified, so it is UNKNOWN.
+      unverified.push({
+        jobname: row.jobname,
+        slug: null,
+        reason: `${parsed.unresolved} pg_net call(s) whose URL is computed at runtime could not be resolved — may target an Edge Function; verify by hand`
+      });
     }
   }
   const deployed = listing && listing.ok ? new Set(listing.slugs) : null;
@@ -445,11 +525,40 @@ async function findOrphanCrons({ pgClient, projectRef, listing }) {
 
 // ── Cleanup SQL ─────────────────────────────────────────────────────────────
 
-// Codex r1 #1: a Vault secret is deleted only when NO surviving cron.job
-// command still references it (a renamed/custom cron, a hand-scheduled
-// rumen-reinforce, ...). The check runs in the same statement, inside the
-// cleanup transaction, after the unschedule — so it sees exactly the crons
-// that will survive. Repeating cleanup is a no-op.
+// Vault retention (Codex r1 #1, r2 #1). A rumen Vault secret is deleted
+// only when nothing that survives the unschedule can still consume it:
+//   (a) a cron.job command naming it by NAME or by its UUID (id),
+//   (b) a user function body (outside system/extension schemas) naming it by
+//       name or id — a cron may call a wrapper function,
+//   (c) CONSERVATIVE: any surviving cron that reads Vault but references no
+//       existing Vault secret by literal name or id (dynamic lookup) — its
+//       consumer cannot be resolved, so every rumen secret is retained.
+// The same CTE drives the DELETE and the retained-secret report, and both
+// run inside the cleanup transaction after the unschedule. Repeat = no-op.
+const VAULT_SYSTEM_SCHEMAS = ['pg_catalog', 'information_schema', 'vault', 'pgsodium', 'pgsodium_masks', 'cron', 'net', 'extensions', 'graphql', 'graphql_public', 'realtime', 'supabase_functions', 'storage', 'auth'];
+
+function vaultRetentionCte() {
+  const names = RUMEN_VAULT_SECRETS.map((n) => `'${n}'`).join(', ');
+  const sys = VAULT_SYSTEM_SCHEMAS.map((n) => `'${n}'`).join(', ');
+  return (
+    'with cand as (select s.id, s.name from vault.secrets s where s.name in (' + names + ')), ' +
+    'unresolved as (select j.jobname from cron.job j ' +
+      "where j.command ~* '(vault|decrypted_secret)' " +
+      'and not exists (select 1 from vault.secrets s2 where strpos(j.command, s2.name) > 0 ' +
+      'or strpos(lower(j.command), lower(s2.id::text)) > 0)), ' +
+    'consumers as (' +
+      "select c.name, 'cron ' || j.jobname || ' (by name or id)' as consumer from cand c join cron.job j " +
+        'on strpos(j.command, c.name) > 0 or strpos(lower(j.command), lower(c.id::text)) > 0 ' +
+      'union all ' +
+      "select c.name, 'cron ' || u.jobname || ' (reads Vault, secret not resolvable)' from cand c cross join unresolved u " +
+      'union all ' +
+      "select c.name, 'function ' || n.nspname || '.' || p.proname || ' (by name or id)' from cand c " +
+        'join pg_proc p on strpos(p.prosrc, c.name) > 0 or strpos(lower(p.prosrc), lower(c.id::text)) > 0 ' +
+        'join pg_namespace n on n.oid = p.pronamespace where n.nspname not in (' + sys + ')' +
+    ') '
+  );
+}
+
 function buildCleanupSql({ includeVault = false } = {}) {
   const names = RUMEN_CRON_JOBS.map((j) => `'${j.jobname}'`).join(', ');
   const statements = [
@@ -457,18 +566,17 @@ function buildCleanupSql({ includeVault = false } = {}) {
   ];
   if (includeVault) {
     statements.push(
-      `delete from vault.secrets s where s.name in (${RUMEN_VAULT_SECRETS.map((n) => `'${n}'`).join(', ')}) ` +
-      'and not exists (select 1 from cron.job j where strpos(j.command, s.name) > 0);'
+      vaultRetentionCte() +
+      'delete from vault.secrets s where s.id in (select id from cand) and s.name not in (select name from consumers);'
     );
   }
   return statements;
 }
 
-// Which rumen Vault secrets are still referenced by surviving crons (run
-// inside the cleanup transaction, after buildCleanupSql's statements).
+// Rumen Vault secrets kept by the retention rule, with their consumers.
 const RETAINED_SECRETS_SQL =
-  'select s.name, array_agg(j.jobname order by j.jobname) as jobs from vault.secrets s ' +
-  'join cron.job j on strpos(j.command, s.name) > 0 where s.name = any($1::text[]) group by s.name order by s.name';
+  vaultRetentionCte() +
+  'select name, array_agg(distinct consumer order by consumer) as jobs from consumers group by name order by name';
 
 module.exports = {
   PIN_FILENAME,
@@ -482,10 +590,13 @@ module.exports = {
   resolveProjectGuard,
   formatGuardRefusal,
   projectRefFromDatabaseUrl,
+  databaseIdentity,
+  DESTINATION_OVERRIDE_PARAMS,
   listDeployedFunctions,
   partitionVerified,
   parseCronFunctionTarget,
   parseCronFunctionTargets,
+  parseCronHttpCalls,
   findOrphanCrons,
   buildCleanupSql,
   RETAINED_SECRETS_SQL

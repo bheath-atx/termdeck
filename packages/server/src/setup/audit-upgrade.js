@@ -693,6 +693,17 @@ async function auditUpgrade({
     });
 
     if (target.cronFor) {
+      // Codex r2 #2: an unreadable cron state (permission denied, pg_cron
+      // missing, timeout) is NOT "absent" — it must never vanish into
+      // missing[] (which deferCronApply then silently ignores).
+      if (probeResult.probeError) {
+        blocking.push({
+          name: target.name,
+          reason: `could not read cron state for "${target.cronFor}" (${probeResult.probeError}) — cannot tell whether a cron exists or calls a deployed function`,
+          probeError: true
+        });
+        continue;
+      }
       if (probeResult.present) {
         const listing = await getListing();
         const deployed = listing && listing.ok ? new Set(listing.slugs) : null;

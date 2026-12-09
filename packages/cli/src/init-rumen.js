@@ -476,29 +476,41 @@ async function runRumenAudit(projectRef, secrets, dryRun, projectGuard, opts = {
       ...(opts._listFunctions ? { _listFunctions: opts._listFunctions } : {})
     });
     const blocking = result.blocking || [];
+    const auditErrors = result.errors || [];
+    // Codex r2 #2: success requires the audit's own ok AND no blockers AND
+    // no errors — never rebuilt from the blocker count alone.
+    const auditOk = result.ok !== false && blocking.length === 0 && auditErrors.length === 0;
     for (const b of (result.blocking || [])) {
       process.stdout.write(`    ✗ RED ${b.name}: ${b.reason}\n`);
     }
     const nBlocking = (result.blocking || []).length;
-    if (nBlocking === 0 && result.applied.length === 0 && result.errors.length === 0 && result.skipped.length === 0) {
-      ok(`(install up to date — ${result.probed.length} probes all present)`);
-      return { ok: true, blocking };
+    if (nBlocking === 0 && (result.applied || []).length === 0 && auditErrors.length === 0 && (result.skipped || []).length === 0) {
+      if (!auditOk) {
+        fail('audit reported failure (ok=false) without findings');
+        return { ok: false, blocking, errors: auditErrors, error: 'audit returned ok=false' };
+      }
+      ok(`(install up to date — ${(result.probed || []).length} probes all present)`);
+      return { ok: true, blocking, errors: auditErrors };
     }
-    ok(`(probed ${result.probed.length}, applied ${result.applied.length}, skipped ${result.skipped.length}, blocking ${nBlocking})`);
-    for (const name of result.applied) {
+    const applied = result.applied || [];
+    const skipped = result.skipped || [];
+    ok(`(probed ${(result.probed || []).length}, applied ${applied.length}, skipped ${skipped.length}, blocking ${nBlocking}, errors ${auditErrors.length})`);
+    for (const name of applied) {
       process.stdout.write(`    ✓ applied ${name}\n`);
     }
     // Sprint 51.6 T3 — Bug D: surface skipped[] entries (functionSource
     // probes that detected drift but can't auto-redeploy from audit). The
     // wizard will redeploy below in the deployFunctions step, which fixes
     // the drift; this print just makes the diagnosis visible.
-    for (const s of result.skipped) {
+    for (const s of skipped) {
       process.stdout.write(`    ⊘ skipped ${s.name}: ${s.reason}\n`);
     }
-    for (const e of result.errors) {
+    for (const e of auditErrors) {
       process.stdout.write(`    ! ${e.name}: ${e.error}\n`);
     }
-    return { ok: nBlocking === 0, blocking };
+    const out = { ok: auditOk, blocking, errors: auditErrors };
+    if (!auditOk && result.ok === false && nBlocking === 0 && auditErrors.length === 0) out.error = 'audit returned ok=false';
+    return out;
   } catch (err) {
     fail(err.message);
     return { ok: false, blocking: [], error: err.message };
@@ -1282,12 +1294,10 @@ async function runCleanup(flags, deps = {}) {
     process.stderr.write('\n[init --rumen --cleanup] DATABASE_URL missing from ~/.termdeck/secrets.env — cannot connect.\n');
     return 2;
   }
-  const dbRef = rumenGuard.projectRefFromDatabaseUrl(dbUrl);
-  if (dbRef !== projectRef) {
-    process.stderr.write(
-      `\nREFUSED: DATABASE_URL points at project "${dbRef || 'unrecognized host'}" but --project-ref is "${projectRef}". ` +
-      'Nothing was changed. Point DATABASE_URL at the project you mean to clean up.\n'
-    );
+  // Codex r2 #3: same driver-semantics identity check as the wizard.
+  const dbCheck = checkDatabaseIdentity(dbUrl, projectRef, '--project-ref');
+  if (!dbCheck.ok) {
+    process.stderr.write(`\n${dbCheck.message}\n`);
     return 12;
   }
 
@@ -1319,14 +1329,14 @@ async function runCleanup(flags, deps = {}) {
     for (const st of statements) await client.query(st);
     let retained = [];
     if (flags.includeVault) {
-      const kept = await client.query(rumenGuard.RETAINED_SECRETS_SQL, [rumenGuard.RUMEN_VAULT_SECRETS.slice()]);
+      const kept = await client.query(rumenGuard.RETAINED_SECRETS_SQL);
       retained = ((kept && kept.rows) || []).map((r) => ({ name: r.name, jobs: Array.isArray(r.jobs) ? r.jobs : [] }));
     }
     await client.query('commit');
     for (const k of retained) {
       process.stdout.write(
-        `  ⊘ kept Vault secret ${k.name}: still referenced by surviving cron job(s) ${k.jobs.join(', ')}. ` +
-        'Unschedule those first if the secret should go.\n'
+        `  ⊘ kept Vault secret ${k.name}: still used (or possibly used) by ${k.jobs.join(', ')}. ` +
+        'Remove those consumers first if the secret should go.\n'
       );
     }
     const left = await client.query(
@@ -1355,16 +1365,17 @@ async function runCleanup(flags, deps = {}) {
 // Codex r1 #4: the wizard writes tables, Vault secrets and crons through
 // DATABASE_URL, so its project must be PROVEN equal to the guarded ref.
 // An unrecognizable host is refused (fail closed), not waved through.
-function checkDatabaseIdentity(databaseUrl, projectRef) {
-  const dbRef = rumenGuard.projectRefFromDatabaseUrl(databaseUrl);
+function checkDatabaseIdentity(databaseUrl, projectRef, source = 'SUPABASE_URL') {
+  const id = rumenGuard.databaseIdentity(databaseUrl);
+  const dbRef = id.ref;
   if (!dbRef) {
     return {
       ok: false,
       dbRef: null,
       message:
-        `REFUSED: cannot tell which Supabase project DATABASE_URL points at (expected the direct host ` +
+        `REFUSED: cannot tell which Supabase project DATABASE_URL points at (${id.reason || 'unknown'}; expected the direct host ` +
         `db.<ref>.supabase.co or a Shared Pooler URL with user postgres.<ref>). The guard verified project ` +
-        `"${projectRef}" from SUPABASE_URL, but database/Vault/cron writes go through DATABASE_URL. ` +
+        `"${projectRef}" from ${source}, but database/Vault/cron writes go through DATABASE_URL. ` +
         'Nothing was changed. Use the direct or pooler connection string from the project dashboard.'
     };
   }
@@ -1373,7 +1384,7 @@ function checkDatabaseIdentity(databaseUrl, projectRef) {
       ok: false,
       dbRef,
       message:
-        `REFUSED: DATABASE_URL points at project "${dbRef}" but SUPABASE_URL is project "${projectRef}". ` +
+        `REFUSED: DATABASE_URL points at project "${dbRef}" but ${source} is project "${projectRef}". ` +
         'The wizard would write tables/crons into one project and deploy functions to another. Nothing was changed.'
     };
   }
@@ -1428,9 +1439,15 @@ async function finishInstall({ flags, projectRef, secrets, guard }, deps = {}) {
       label: 'Re-audit after deploy: checking every rumen cron has a verified function...'
     });
     const blocking = (after && after.blocking) || [];
-    if (!after || !after.ok || blocking.length > 0) {
+    const auditErrors = (after && after.errors) || [];
+    if (!after || after.ok !== true || blocking.length > 0 || auditErrors.length > 0) {
+      const what = [
+        blocking.length ? `${blocking.length} blocking` : '',
+        auditErrors.length ? `${auditErrors.length} error(s): ${auditErrors.map((e) => e.name).join(', ')}` : '',
+        after && after.error ? after.error : ''
+      ].filter(Boolean).join('; ') || 'audit failed';
       process.stderr.write(
-        `\n[init --rumen] unresolved RED audit findings (${blocking.length || (after && after.error) || 'audit failed'}) — ` +
+        `\n[init --rumen] unresolved RED audit findings (${what}) — ` +
         'the install is NOT complete. Fix the items above (or remove orphan crons with --cleanup) and re-run.\n'
       );
       return 15;
