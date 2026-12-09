@@ -350,48 +350,113 @@ function partitionVerified(listing, wanted) {
 
 const FUNCTION_URL_RE = /https?:\/\/([a-z0-9]+)\.supabase\.(?:co|in)\/functions\/v1\/([A-Za-z0-9_-]+)/;
 const FUNCTION_PATH_RE_G = /\/functions\/v1\/([A-Za-z0-9_-]+)/g;
-const LITERAL_HOST_BEFORE_RE = /https?:\/\/([a-z0-9]+)\.supabase\.(?:co|in)$/;
 
 const HTTP_CALL_RE_G = /\bhttp_(post|get|delete|put|patch)\s*\(/gi; // pg_net net.http_* and pgsql-http http_*
-const LITERAL_URL_RE_G = /'(https?:\/\/[^']*)'/gi;
 
-// Codex r1 #6 / r2 #4: parse a cron command per HTTP call. Each
-// [net.]http_{post,get,delete,put,patch}( call is one segment (up to the next).
-// A segment is
-//   - one or more Edge Function targets when it contains /functions/v1/<slug>
-//     (literal host → ref; host built at runtime → ref null, templated),
-//   - positively classified as non-Edge-Function only when it contains a
-//     literal http(s) URL and no /functions/v1/ path,
-//   - otherwise UNRESOLVED (whole URL computed at runtime, e.g.
-//     url := current_setting('app.fn_url')) — never silently dropped.
+// Split the argument list of the call whose "(" is at `open`. Tracks
+// parentheses/brackets, '...' strings ('' escape, E'' backslashes), "..."
+// identifiers and -- / /* */ comments (dropped). Returns { args: string[] }
+// or { uncertain: reason } — dollar quoting or an unterminated construct
+// makes the split uncertain, and the caller then treats the URL as UNKNOWN.
+function splitCallArgs(text, open) {
+  const args = [];
+  let depth = 0;
+  let cur = '';
+  for (let i = open + 1; i < text.length; i++) {
+    const ch = text[i];
+    const nx = text[i + 1];
+    if (ch === '-' && nx === '-') { const e = text.indexOf('\n', i); if (e < 0) return { uncertain: 'unterminated -- comment' }; i = e; cur += ' '; continue; }
+    if (ch === '/' && nx === '*') { const e = text.indexOf('*/', i + 2); if (e < 0) return { uncertain: 'unterminated /* comment' }; i = e + 1; cur += ' '; continue; }
+    if (ch === '$') {
+      const tag = text.slice(i).match(/^\$[A-Za-z_]*\$/);
+      if (tag) return { uncertain: 'dollar-quoted string in call' };
+    }
+    if (ch === "'") {
+      const escapeStyle = /[eE]$/.test(cur) && !/\w[eE]$/.test(cur);
+      let j = i + 1;
+      for (; j < text.length; j++) {
+        if (escapeStyle && text[j] === '\\') { j++; continue; }
+        if (text[j] === "'") { if (text[j + 1] === "'") { j++; continue; } break; }
+      }
+      if (j >= text.length) return { uncertain: 'unterminated string literal' };
+      cur += text.slice(i, j + 1); i = j; continue;
+    }
+    if (ch === '"') {
+      const j = text.indexOf('"', i + 1);
+      if (j < 0) return { uncertain: 'unterminated quoted identifier' };
+      cur += text.slice(i, j + 1); i = j; continue;
+    }
+    if (ch === '(' || ch === '[') { depth++; cur += ch; continue; }
+    if (ch === ')' || ch === ']') {
+      if (depth === 0) { args.push(cur.trim()); return { args }; }
+      depth--; cur += ch; continue;
+    }
+    if (ch === ',' && depth === 0) { args.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  return { uncertain: 'unbalanced parentheses' };
+}
+
+const NAMED_ARG_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*(:=|=>)\s*([\s\S]*)$/;
+const SINGLE_LITERAL_RE = /^'((?:[^']|'')*)'(\s*::\s*(text|varchar|character varying))?$/i;
+
+// The expression that supplies the request URL: the named url/uri argument,
+// else the first positional argument (pg_net http_* and pgsql-http http_*
+// both take the URL first). null when it cannot be identified.
+function urlArgument(args) {
+  if (!args || args.length === 0 || args[0] === '') return null;
+  const named = args.map((a) => a.match(NAMED_ARG_RE));
+  const urlNamed = named.find((n) => n && /^(url|uri)$/i.test(n[1]));
+  if (urlNamed) return urlNamed[3].trim();
+  if (named[0]) return null; // first arg is named something else: no positional URL
+  return args[0];
+}
+
+// Codex r1 #6 / r2 #4 / r3 #2: parse a cron command per HTTP call and
+// classify ONLY the URL argument of each call. Literals elsewhere in the
+// call (body, headers, comments) never resolve it.
+//   - URL argument is exactly one string literal: an Edge Function target
+//     with a literal ref when it is https://<ref>.supabase.co/functions/v1/x,
+//     otherwise external (positively classified as not an Edge Function);
+//   - URL argument is an expression containing '/functions/v1/<slug>': a
+//     templated target (host built at runtime; ref null);
+//   - anything else, or an argument list we cannot split: UNRESOLVED.
 // Returns { calls, targets: [{ slug, ref, templated }], unresolved, external }.
 function parseCronHttpCalls(command) {
   const out = { calls: 0, targets: [], unresolved: 0, external: 0 };
   if (!command || typeof command !== 'string') return out;
-  const starts = [];
+  const seen = new Set();
+  const add = (slug, ref, templated) => {
+    const key = `${ref || '?'}/${slug}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.targets.push({ slug, ref, templated });
+  };
   HTTP_CALL_RE_G.lastIndex = 0;
   let m;
-  while ((m = HTTP_CALL_RE_G.exec(command)) !== null) starts.push(m.index);
-  out.calls = starts.length;
-  const seen = new Set();
-  for (let i = 0; i < starts.length; i++) {
-    const seg = command.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : command.length);
+  while ((m = HTTP_CALL_RE_G.exec(command)) !== null) {
+    out.calls++;
+    const open = m.index + m[0].length - 1;
+    const split = splitCallArgs(command, open);
+    const expr = split.args ? urlArgument(split.args) : null;
+    if (!expr) { out.unresolved++; continue; }
+    const lit = expr.match(SINGLE_LITERAL_RE);
+    if (lit) {
+      const url = lit[1].replace(/''/g, "'");
+      const fm = url.match(FUNCTION_URL_RE);
+      if (fm && url.indexOf(fm[0]) === 0) { add(fm[2], fm[1], false); continue; }
+      FUNCTION_PATH_RE_G.lastIndex = 0;
+      const anyPath = FUNCTION_PATH_RE_G.exec(url);
+      if (anyPath) { add(anyPath[1], null, true); continue; } // e.g. a proxy host
+      if (/^https?:\/\/[^\s/]+/i.test(url)) out.external++;
+      else out.unresolved++;
+      continue;
+    }
     let found = 0;
     FUNCTION_PATH_RE_G.lastIndex = 0;
     let f;
-    while ((f = FUNCTION_PATH_RE_G.exec(seg)) !== null) {
-      found++;
-      const host = seg.slice(0, f.index).match(LITERAL_HOST_BEFORE_RE);
-      const ref = host ? host[1] : null;
-      const key = `${ref || '?'}/${f[1]}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.targets.push({ slug: f[1], ref, templated: !host });
-    }
-    if (found > 0) continue;
-    LITERAL_URL_RE_G.lastIndex = 0;
-    if (LITERAL_URL_RE_G.test(seg)) out.external++;
-    else out.unresolved++;
+    while ((f = FUNCTION_PATH_RE_G.exec(expr)) !== null) { found++; add(f[1], null, true); }
+    if (found === 0) out.unresolved++;
   }
   return out;
 }
@@ -525,36 +590,62 @@ async function findOrphanCrons({ pgClient, projectRef, listing }) {
 
 // ── Cleanup SQL ─────────────────────────────────────────────────────────────
 
-// Vault retention (Codex r1 #1, r2 #1). A rumen Vault secret is deleted
-// only when nothing that survives the unschedule can still consume it:
-//   (a) a cron.job command naming it by NAME or by its UUID (id),
-//   (b) a user function body (outside system/extension schemas) naming it by
-//       name or id — a cron may call a wrapper function,
-//   (c) CONSERVATIVE: any surviving cron that reads Vault but references no
-//       existing Vault secret by literal name or id (dynamic lookup) — its
-//       consumer cannot be resolved, so every rumen secret is retained.
-// The same CTE drives the DELETE and the retained-secret report, and both
-// run inside the cleanup transaction after the unschedule. Repeat = no-op.
-const VAULT_SYSTEM_SCHEMAS = ['pg_catalog', 'information_schema', 'vault', 'pgsodium', 'pgsodium_masks', 'cron', 'net', 'extensions', 'graphql', 'graphql_public', 'realtime', 'supabase_functions', 'storage', 'auth'];
+// Vault retention (Codex r1 #1, r2 #1, r3 #1). A rumen Vault secret is
+// deleted only when nothing that survives the unschedule can still consume it.
+//
+// Sources scanned (after the unschedule, inside the cleanup transaction):
+// every cron.job command, every user function body and every user view
+// definition (outside system schemas and not owned by an extension) — a cron
+// may reach Vault through a wrapper function or view.
+//
+//   (a) A secret whose NAME or UUID appears literally in any source is kept.
+//   (b) A source that mentions Vault ("vault" / "decrypted_secret") is a
+//       Vault reader. Each literal lookup of the exact shape
+//         (select [x.]decrypted_secret from vault.decrypted_secrets [x]
+//          where [x.](name|id) = '<literal>'[::type] [limit 1])   -- or ending
+//         in ';' / end of a function body
+//       is removed; if ANY Vault mention remains, that reader has a lookup we
+//       cannot resolve (dynamic name, EXECUTE, other syntax, a mixed command)
+//       and EVERY rumen secret is kept. Mentioning some other secret
+//       literally does not make a dynamic lookup resolved.
+// The same CTE drives the DELETE and the retained-secret report. Repeat =
+// no-op. Limit: lookups whose text never contains "vault" (e.g. built by
+// string concatenation of fragments) cannot be seen by any static check.
+const VAULT_SYSTEM_SCHEMAS = ['pg_catalog', 'information_schema', 'vault', 'pgsodium', 'pgsodium_masks', 'cron', 'net', 'extensions', 'graphql', 'graphql_public', 'realtime', 'supabase_functions', 'storage', 'auth', 'pg_toast'];
+
+// ARE regex (Postgres) for one fully literal Vault lookup subselect.
+const VAULT_LITERAL_LOOKUP_ARE =
+  "select\\s+(\\w+\\.)?decrypted_secret\\s+from\\s+vault\\.decrypted_secrets(\\s+(as\\s+)?\\w+)?" +
+  "\\s+where\\s+(\\w+\\.)?(name|id)\\s*=\\s*'[^']*'(::\\w+)?(\\s+limit\\s+1)?\\s*(\\)|;|$)";
+
+function sqlLiteral(str) {
+  return `'${String(str).replace(/'/g, "''")}'`;
+}
 
 function vaultRetentionCte() {
   const names = RUMEN_VAULT_SECRETS.map((n) => `'${n}'`).join(', ');
   const sys = VAULT_SYSTEM_SCHEMAS.map((n) => `'${n}'`).join(', ');
+  const userObj = (alias, oidCol) =>
+    `n.nspname not in (${sys}) and not exists (select 1 from pg_depend d where d.objid = ${alias}.${oidCol} and d.deptype = 'e')`;
   return (
     'with cand as (select s.id, s.name from vault.secrets s where s.name in (' + names + ')), ' +
-    'unresolved as (select j.jobname from cron.job j ' +
-      "where j.command ~* '(vault|decrypted_secret)' " +
-      'and not exists (select 1 from vault.secrets s2 where strpos(j.command, s2.name) > 0 ' +
-      'or strpos(lower(j.command), lower(s2.id::text)) > 0)), ' +
+    'src as (' +
+      "select 'cron ' || j.jobname as who, j.command as body from cron.job j " +
+      'union all ' +
+      "select 'function ' || n.nspname || '.' || p.proname, p.prosrc from pg_proc p " +
+        'join pg_namespace n on n.oid = p.pronamespace where ' + userObj('p', 'oid') + ' ' +
+      'union all ' +
+      "select 'view ' || n.nspname || '.' || c.relname, pg_get_viewdef(c.oid) from pg_class c " +
+        "join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('v', 'm') and " + userObj('c', 'oid') +
+    '), ' +
+    'unresolved as (select who from src ' +
+      "where body ~* '(vault|decrypted_secret)' " +
+      'and regexp_replace(body, ' + sqlLiteral(VAULT_LITERAL_LOOKUP_ARE) + ", '', 'gi') ~* '(vault|decrypted_secret)'), " +
     'consumers as (' +
-      "select c.name, 'cron ' || j.jobname || ' (by name or id)' as consumer from cand c join cron.job j " +
-        'on strpos(j.command, c.name) > 0 or strpos(lower(j.command), lower(c.id::text)) > 0 ' +
+      "select c.name, r.who || ' (by name or id)' as consumer from cand c join src r " +
+        'on strpos(r.body, c.name) > 0 or strpos(lower(r.body), lower(c.id::text)) > 0 ' +
       'union all ' +
-      "select c.name, 'cron ' || u.jobname || ' (reads Vault, secret not resolvable)' from cand c cross join unresolved u " +
-      'union all ' +
-      "select c.name, 'function ' || n.nspname || '.' || p.proname || ' (by name or id)' from cand c " +
-        'join pg_proc p on strpos(p.prosrc, c.name) > 0 or strpos(lower(p.prosrc), lower(c.id::text)) > 0 ' +
-        'join pg_namespace n on n.oid = p.pronamespace where n.nspname not in (' + sys + ')' +
+      "select c.name, u.who || ' (unresolved Vault lookup)' from cand c cross join unresolved u" +
     ') '
   );
 }
@@ -597,7 +688,9 @@ module.exports = {
   parseCronFunctionTarget,
   parseCronFunctionTargets,
   parseCronHttpCalls,
+  splitCallArgs,
   findOrphanCrons,
   buildCleanupSql,
-  RETAINED_SECRETS_SQL
+  RETAINED_SECRETS_SQL,
+  VAULT_LITERAL_LOOKUP_ARE
 };

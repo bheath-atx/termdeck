@@ -217,6 +217,9 @@ Each entry: incident date, version(s) involved, symptom, root cause, fix, failur
     - An unreadable cron probe (permission denied, no pg_cron) is `blocking[]`, never "missing"; the wizard fails on audit `ok=false` or `errors[]` as well as on blockers.
     - Database identity comes from node-postgres's effective connection parameters; any destination/identity override in the query string (`host`, `hostaddr`, `port`, `user`, `service`, `dbname`, ...) is refused (wizard and `--cleanup`).
     - Orphan detection parses per HTTP call; a call whose whole URL is computed at runtime is UNKNOWN, never dropped.
+  - Codex review r3 hardening:
+    - Vault retention: a surviving cron, user function or user view that mentions Vault with ANY lookup that is not a fully literal `(select decrypted_secret from vault.decrypted_secrets where name|id = '<literal>')` keeps every rumen secret. Mentioning another secret literally no longer makes a dynamic lookup "resolved". Extension-owned functions are ignored.
+    - Orphan detection classifies only the URL argument of each `http_*` call (named `url`/`uri` or first positional). Literals in the body, headers or comments never resolve it. An argument list it cannot split (dollar quoting, unbalanced) is UNKNOWN.
 - **Status:** Fixed in branch `fix/rumen-installer-orphan-crons`. The live cleanup of the three projects is separate and needs Brad's approval (sprint `LIVE-SQL-0*`).
 - **Class:** **P — Orphaned execution surface** (new); **I — Silent no-op** (compounding); **O** (deploy step not reached).
 

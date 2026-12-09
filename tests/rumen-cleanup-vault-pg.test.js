@@ -111,7 +111,7 @@ test('real PG: surviving cron with an unresolvable Vault lookup retains every ru
     const r = await cleanup(c);
     assert.equal(r.value, 0, r.out);
     assert.deepEqual(await secretNames(c), ['graph_inference_service_role_key', 'other_key', 'rumen_service_role_key']);
-    assert.match(r.out, /reads Vault, secret not resolvable/);
+    assert.match(r.out, /cron dynamic \(unresolved Vault lookup\)/);
   });
 });
 
@@ -151,5 +151,76 @@ test('real PG: the statements are exactly buildCleanupSql({includeVault:true})',
   await withDb(async (c) => {
     for (const s of st) await c.query(s); // valid SQL on a real server
     await c.query(guard.RETAINED_SECRETS_SQL);
+  });
+});
+
+// ── Codex r3 #1 ────────────────────────────────────────────────────────────
+
+const dynLookup = "(select decrypted_secret from vault.decrypted_secrets where name = current_setting('app.key_name'))";
+const litLookup = (n) => `(select decrypted_secret from vault.decrypted_secrets where name = '${n}')`;
+
+test('r3 real PG: command mixing a literal other_key lookup with a dynamic lookup retains every rumen secret', { skip }, async () => {
+  await withDb(async (c) => {
+    await c.query('insert into cron.job (jobname, command) values ($1,$2),($3,$4)', [
+      'rumen-tick', byName('rumen-tick', 'rumen_service_role_key'),
+      'mixed', `select net.http_post(url := 'https://example.com/hook', headers := jsonb_build_object('X-A', ${litLookup('other_key')}, 'Authorization', 'Bearer ' || ${dynLookup}))`
+    ]);
+    const r = await cleanup(c);
+    assert.equal(r.value, 0, r.out);
+    assert.deepEqual(await secretNames(c), ['graph_inference_service_role_key', 'other_key', 'rumen_service_role_key']);
+    assert.match(r.out, /cron mixed \(unresolved Vault lookup\)/);
+  });
+});
+
+test('r3 real PG: dynamic wrapper function (EXECUTE / setting-driven name) retains every rumen secret', { skip }, async () => {
+  await withDb(async (c) => {
+    await c.query(`create function public.get_key(k text) returns text language plpgsql as $f$
+      declare v text; begin
+        execute format('select decrypted_secret from vault.decrypted_secrets where name = %L', k) into v;
+        return v;
+      end $f$`);
+    await c.query('insert into cron.job (jobname, command) values ($1,$2),($3,$4)', [
+      'rumen-tick', byName('rumen-tick', 'rumen_service_role_key'),
+      'via-wrapper', "select net.http_post(url := 'https://example.com/x', headers := jsonb_build_object('Authorization', public.get_key(current_setting('app.k'))))"
+    ]);
+    const r = await cleanup(c);
+    assert.equal(r.value, 0, r.out);
+    assert.deepEqual(await secretNames(c), ['graph_inference_service_role_key', 'other_key', 'rumen_service_role_key']);
+    assert.match(r.out, /function public\.get_key \(unresolved Vault lookup\)/);
+  });
+});
+
+test('r3 real PG: SQL wrapper with a setting-driven name retains; "or" after a literal lookup is not resolved', { skip }, async () => {
+  await withDb(async (c) => {
+    await c.query(`create function public.k2() returns text language sql as
+      $f$ select decrypted_secret from vault.decrypted_secrets where name = 'other_key' or name = current_setting('app.k') $f$`);
+    await c.query('insert into cron.job (jobname, command) values ($1,$2)', ['w', 'select public.k2()']);
+    const r = await cleanup(c);
+    assert.equal(r.value, 0, r.out);
+    assert.deepEqual(await secretNames(c), ['graph_inference_service_role_key', 'other_key', 'rumen_service_role_key']);
+  });
+});
+
+test('r3 real PG: aliased / limit-1 / ::uuid literal lookups of other secrets are resolved (rumen secrets deleted)', { skip }, async () => {
+  await withDb(async (c) => {
+    const id = (await c.query("select id from vault.secrets where name = 'other_key'")).rows[0].id;
+    await c.query('insert into cron.job (jobname, command) values ($1,$2),($3,$4)', [
+      'rumen-tick', byName('rumen-tick', 'rumen_service_role_key'),
+      'aliased', `select net.http_post(url := 'https://example.com/a', headers := jsonb_build_object('A', (SELECT ds.decrypted_secret FROM vault.decrypted_secrets AS ds WHERE ds.name = 'other_key' LIMIT 1), 'B', (select decrypted_secret from vault.decrypted_secrets where id = '${id}'::uuid)))`
+    ]);
+    const r = await cleanup(c);
+    assert.equal(r.value, 0, r.out);
+    assert.deepEqual(await secretNames(c), ['other_key']);
+  });
+});
+
+test('r3 real PG: extension-owned functions do not count as consumers', { skip }, async () => {
+  await withDb(async (c) => {
+    // pgcrypto (installed by SCHEMA) owns many functions; none mention vault,
+    // and a dynamic Vault reader owned by no extension is still caught (above).
+    await c.query('insert into cron.job (jobname, command) values ($1,$2)', ['rumen-tick', byName('rumen-tick', 'rumen_service_role_key')]);
+    const r = await cleanup(c);
+    assert.equal(r.value, 0, r.out);
+    assert.deepEqual(await secretNames(c), ['other_key']);
   });
 });

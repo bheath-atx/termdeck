@@ -1014,9 +1014,10 @@ test('r1 NIT: help lists prerequisites per mode', () => {
 
 test('r2#1 buildCleanupSql: vault delete honours name OR id consumers, wrappers and unresolvable readers', () => {
   const del = guard.buildCleanupSql({ includeVault: true })[1];
-  assert.match(del, /strpos\(lower\(j\.command\), lower\(c\.id::text\)\)/, 'id references');
+  assert.match(del, /strpos\(lower\(r\.body\), lower\(c\.id::text\)\)/, 'id references');
   assert.match(del, /pg_proc/, 'wrapper functions');
-  assert.match(del, /reads Vault, secret not resolvable/, 'unresolvable readers retain');
+  assert.match(del, /pg_get_viewdef/, 'views');
+  assert.match(del, /unresolved Vault lookup/, 'unresolvable readers retain');
   assert.match(guard.RETAINED_SECRETS_SQL, /from consumers group by name/);
   // same CTE drives delete and report
   const cte = del.slice(0, del.indexOf(' delete from'));
@@ -1186,4 +1187,63 @@ test('r2#4 findOrphanCrons: /functions/v1/ mentioned via a wrapper (no http call
   });
   assert.equal(r.unverified.length, 1);
   assert.match(r.unverified[0].reason, /wrapper/);
+});
+
+// ═══ Codex r3 fixes (FIX-BRIEF-B1-r3) ═══════════════════════════════════════
+
+test('r3#2 runtime URL + unrelated https literal in the body/headers/comment stays UNRESOLVED → health warn', async () => {
+  const commands = [
+    "select net.http_post(url := current_setting('app.fn_url'), body := '{\"callback\":\"https://example.com/cb\"}'::jsonb)",
+    "select net.http_post(url := current_setting('app.fn_url'), headers := jsonb_build_object('Referer', 'https://example.com'))",
+    "select net.http_post(url := current_setting('app.fn_url') /* was 'https://example.com/x' */, body := '{}'::jsonb)",
+    "select net.http_post(current_setting('app.fn_url'), '{\"u\":\"https://example.com\"}'::jsonb)",
+    "select net.http_post(body := '{}'::jsonb, url := (select v from cfg where k = 'https://example.com'))"
+  ];
+  for (const command of commands) {
+    const p = guard.parseCronHttpCalls(command);
+    assert.equal(p.external, 0, command);
+    assert.equal(p.unresolved, 1, command);
+    const r = await guard.findOrphanCrons({
+      pgClient: orphanClient([{ jobid: 7, jobname: 'runtime', active: true, command }]),
+      projectRef: REF_A, listing: { ok: true, slugs: [] }
+    });
+    assert.equal(health._summarizeOrphanResult(r).status, 'warn', command);
+  }
+});
+
+test('r3#2 only the URL argument classifies: function path in the body does not create a target', () => {
+  const p = guard.parseCronHttpCalls(`select net.http_post(url := 'https://example.com/hook', body := '{"next":"https://${REF_A}.supabase.co/functions/v1/rumen-tick"}'::jsonb)`);
+  assert.deepEqual(p, { calls: 1, targets: [], unresolved: 0, external: 1 });
+});
+
+test('r3#2 literal URL argument forms: named, positional, ::text cast, escaped quote', () => {
+  const lit = `https://${REF_A}.supabase.co/functions/v1/rumen-tick`;
+  for (const command of [
+    `select net.http_post(url := '${lit}', headers := '{}'::jsonb)`,
+    `select net.http_post(url => '${lit}'::text)`,
+    `select net.http_post('${lit}', '{}'::jsonb)`,
+    `SELECT net.http_post(\n  url := '${lit}', -- nightly\n  body := '{}'::jsonb)`
+  ]) {
+    assert.deepEqual(guard.parseCronHttpCalls(command).targets, [{ slug: 'rumen-tick', ref: REF_A, templated: false }], command);
+  }
+  // coalesce with a literal fallback is NOT a literal URL: templated, not trusted
+  const co = guard.parseCronHttpCalls(`select net.http_post(url := coalesce(current_setting('app.u', true), '${lit}'))`);
+  assert.deepEqual(co.targets, [{ slug: 'rumen-tick', ref: null, templated: true }]);
+});
+
+test('r3#2 uncertain argument split (dollar quoting, unbalanced) → UNRESOLVED', () => {
+  assert.equal(guard.parseCronHttpCalls("select net.http_post(url := $u$https://example.com$u$)").unresolved, 1);
+  assert.equal(guard.parseCronHttpCalls("select net.http_post(url := 'https://example.com'").unresolved, 1);
+  assert.equal(guard.parseCronHttpCalls("select net.http_post(body := '{}'::jsonb)").unresolved, 1, 'no url argument');
+});
+
+test('r3#2 bundled schedule migrations (templated with a real ref) parse as literal targets', () => {
+  const dir = path.join(SETUP_DIR, 'rumen', 'migrations');
+  for (const [file, slug] of [['002_pg_cron_schedule.sql', 'rumen-tick'], ['003_graph_inference_schedule.sql', 'graph-inference'], ['005_doctrine_scan_schedule.sql', 'doctrine-scan'], ['008_pg_cron_extract_sweep.sql', 'rumen-extract-sweep']]) {
+    const sql = fs.readFileSync(path.join(dir, file), 'utf-8').replace(/<project-ref>/g, REF_A);
+    const body = sql.slice(sql.indexOf('SELECT net.http_post('));
+    const p = guard.parseCronHttpCalls(body);
+    assert.deepEqual(p.targets, [{ slug, ref: REF_A, templated: false }], file);
+    assert.equal(p.unresolved, 0, file);
+  }
 });
