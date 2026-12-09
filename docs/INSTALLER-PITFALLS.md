@@ -206,6 +206,12 @@ Each entry: incident date, version(s) involved, symptom, root cause, fix, failur
     - A present cron whose function is not deployed goes to the new `blocking[]` (RED).
   - `health.js`: new WARN check `rumen-orphan-crons`. `termdeck doctor` gets a new "Edge Function crons" section.
   - The doctrine-scan placeholder is restored, and `sync-rumen-functions.sh` now preserves it.
+  - Codex review r1 hardening (fail closed everywhere evidence is missing):
+    - An unreadable pin (EACCES, broken symlink, inaccessible parent dir) refuses; only ENOENT means "no pin".
+    - The full wizard refuses when `DATABASE_URL`'s project cannot be identified (unknown host), not just on a recognized mismatch.
+    - A present cron whose function cannot be verified (listing unavailable) is `blocking[]`, not `skipped[]`. The wizard re-audits after deploy (also with `--skip-schedule`) and exits 15 on any unresolved RED finding.
+    - `--cleanup --include-vault` deletes a rumen Vault secret only when no surviving `cron.job` command references it (checked inside the transaction); retained secrets are reported.
+    - Orphan detection parses every `/functions/v1/<slug>` target per command, including templated hosts (`current_setting(...) || '/functions/v1/x'`); unparseable `net.http_post` crons are surfaced as unverified. Health/doctor report gateway 404s independently of listing success (project-wide, unattributed) and report missing evidence as warn/UNKNOWN, never pass.
 - **Status:** Fixed in branch `fix/rumen-installer-orphan-crons`. The live cleanup of the three projects is separate and needs Brad's approval (sprint `LIVE-SQL-0*`).
 - **Class:** **P — Orphaned execution surface** (new); **I — Silent no-op** (compounding); **O** (deploy step not reached).
 

@@ -128,7 +128,8 @@ const HELP = [
   '                              rumen-extract-sweep). Dry-run by default: prints the SQL.',
   '  --apply                     With --cleanup: execute the SQL after you type the ref back.',
   '  --include-vault             With --cleanup: also delete the rumen_service_role_key and',
-  '                              graph_inference_service_role_key Vault secrets.',
+  '                              graph_inference_service_role_key Vault secrets, except any',
+  '                              still referenced by a surviving cron job (kept + reported).',
   '',
   'Project guard (always on, --yes does not bypass it):',
   '  The target ref must match .supabase-expected-project-ref (walked up from the',
@@ -146,8 +147,13 @@ const HELP = [
   '  termdeck init --rumen --cleanup --project-ref <ref>            # prints SQL only',
   '  termdeck init --rumen --cleanup --apply --project-ref <ref>    # executes after confirm',
   '',
-  'Requires: Supabase CLI and Deno already installed.',
-  'Requires: `termdeck init --mnestra` has already run (needs secrets.env).',
+  'Prerequisites by mode:',
+  '  full wizard (default):  Supabase CLI + Deno installed; `termdeck init --mnestra` has already',
+  '                          run (reads ~/.termdeck/secrets.env: SUPABASE_URL, DATABASE_URL, keys).',
+  '  --only-functions:       Supabase CLI + SUPABASE_ACCESS_TOKEN (or `supabase login`). No Deno,',
+  '                          no secrets.env, no database access.',
+  '  --cleanup:              DATABASE_URL in ~/.termdeck/secrets.env for the same project as',
+  '                          --project-ref. No Supabase CLI or Deno needed.',
   ''
 ].join('\n');
 
@@ -442,34 +448,41 @@ async function applyRumenTables(secrets, dryRun) {
 // Errors are surfaced inline but do NOT abort the wizard — a single
 // failing probe (e.g., pg_cron not enabled when probing for cron.job)
 // shouldn't block the rest of the audit or the rest of the init flow.
-async function runRumenAudit(projectRef, secrets, dryRun, projectGuard) {
-  step('Audit-upgrade: probing for missing schema + cron artifacts...');
-  if (dryRun) { ok('(dry-run)'); return true; }
+// Returns { ok, blocking[], error? } (Codex r1 #2: callers act on it — the
+// initial audit is advisory because the deploy step can repair RED findings,
+// the post-deploy re-audit decides the exit code).
+async function runRumenAudit(projectRef, secrets, dryRun, projectGuard, opts = {}) {
+  step(opts.label || 'Audit-upgrade: probing for missing schema + cron artifacts...');
+  if (dryRun) { ok('(dry-run)'); return { ok: true, blocking: [], dryRun: true }; }
+  const connect = opts.pgConnect || pgRunner.connect;
+  const audit = opts.auditUpgrade || auditUpgradeMod.auditUpgrade;
   let client;
   try {
-    client = await pgRunner.connect(secrets.DATABASE_URL);
+    client = await connect(secrets.DATABASE_URL);
   } catch (err) {
     fail(err.message);
-    return false;
+    return { ok: false, blocking: [], error: `connect failed: ${err.message}` };
   }
   try {
     // supabase-cron-fixes 2026-12-08: crons are scheduled by this wizard
     // itself, AFTER deploy + verify (deferCronApply). The audit still reports
     // a PRESENT cron whose function is missing as a RED blocking finding —
     // the deploy step below is what fixes it in this flow.
-    const result = await auditUpgradeMod.auditUpgrade({
+    const result = await audit({
       pgClient: client,
       projectRef,
       projectGuard,
-      deferCronApply: true
+      deferCronApply: true,
+      ...(opts._listFunctions ? { _listFunctions: opts._listFunctions } : {})
     });
+    const blocking = result.blocking || [];
     for (const b of (result.blocking || [])) {
       process.stdout.write(`    ✗ RED ${b.name}: ${b.reason}\n`);
     }
     const nBlocking = (result.blocking || []).length;
     if (nBlocking === 0 && result.applied.length === 0 && result.errors.length === 0 && result.skipped.length === 0) {
       ok(`(install up to date — ${result.probed.length} probes all present)`);
-      return true;
+      return { ok: true, blocking };
     }
     ok(`(probed ${result.probed.length}, applied ${result.applied.length}, skipped ${result.skipped.length}, blocking ${nBlocking})`);
     for (const name of result.applied) {
@@ -485,10 +498,10 @@ async function runRumenAudit(projectRef, secrets, dryRun, projectGuard) {
     for (const e of result.errors) {
       process.stdout.write(`    ! ${e.name}: ${e.error}\n`);
     }
-    return true;
+    return { ok: nBlocking === 0, blocking };
   } catch (err) {
     fail(err.message);
-    return true; // non-blocking
+    return { ok: false, blocking: [], error: err.message };
   } finally {
     try { await client.end(); } catch (_err) { /* ignore */ }
   }
@@ -1304,7 +1317,18 @@ async function runCleanup(flags, deps = {}) {
   try {
     await client.query('begin');
     for (const st of statements) await client.query(st);
+    let retained = [];
+    if (flags.includeVault) {
+      const kept = await client.query(rumenGuard.RETAINED_SECRETS_SQL, [rumenGuard.RUMEN_VAULT_SECRETS.slice()]);
+      retained = ((kept && kept.rows) || []).map((r) => ({ name: r.name, jobs: Array.isArray(r.jobs) ? r.jobs : [] }));
+    }
     await client.query('commit');
+    for (const k of retained) {
+      process.stdout.write(
+        `  ⊘ kept Vault secret ${k.name}: still referenced by surviving cron job(s) ${k.jobs.join(', ')}. ` +
+        'Unschedule those first if the secret should go.\n'
+      );
+    }
     const left = await client.query(
       'select jobname from cron.job where jobname = any($1::text[])',
       [rumenGuard.RUMEN_CRON_JOBS.map((j) => j.jobname)]
@@ -1314,7 +1338,10 @@ async function runCleanup(flags, deps = {}) {
       process.stderr.write(`\n[init --rumen --cleanup] still present after cleanup: ${remaining.join(', ')}\n`);
       return 14;
     }
-    process.stdout.write(`✓ Rumen cron jobs removed from ${projectRef}${flags.includeVault ? ' (and the two rumen Vault secrets)' : ''}.\n`);
+    const vaultNote = !flags.includeVault
+      ? ''
+      : (retained.length ? ` (rumen Vault secrets not used by a surviving cron were deleted; kept: ${retained.map((k) => k.name).join(', ')})` : ' (and the rumen Vault secrets, none still referenced)');
+    process.stdout.write(`✓ Rumen cron jobs removed from ${projectRef}${vaultNote}.\n`);
     return 0;
   } catch (err) {
     try { await client.query('rollback'); } catch (rbErr) { process.stderr.write(`[init --rumen --cleanup] rollback failed: ${rbErr.message}\n`); }
@@ -1323,6 +1350,93 @@ async function runCleanup(flags, deps = {}) {
   } finally {
     try { await client.end(); } catch (_err) { /* ignore */ }
   }
+}
+
+// Codex r1 #4: the wizard writes tables, Vault secrets and crons through
+// DATABASE_URL, so its project must be PROVEN equal to the guarded ref.
+// An unrecognizable host is refused (fail closed), not waved through.
+function checkDatabaseIdentity(databaseUrl, projectRef) {
+  const dbRef = rumenGuard.projectRefFromDatabaseUrl(databaseUrl);
+  if (!dbRef) {
+    return {
+      ok: false,
+      dbRef: null,
+      message:
+        `REFUSED: cannot tell which Supabase project DATABASE_URL points at (expected the direct host ` +
+        `db.<ref>.supabase.co or a Shared Pooler URL with user postgres.<ref>). The guard verified project ` +
+        `"${projectRef}" from SUPABASE_URL, but database/Vault/cron writes go through DATABASE_URL. ` +
+        'Nothing was changed. Use the direct or pooler connection string from the project dashboard.'
+    };
+  }
+  if (dbRef !== projectRef) {
+    return {
+      ok: false,
+      dbRef,
+      message:
+        `REFUSED: DATABASE_URL points at project "${dbRef}" but SUPABASE_URL is project "${projectRef}". ` +
+        'The wizard would write tables/crons into one project and deploy functions to another. Nothing was changed.'
+    };
+  }
+  return { ok: true, dbRef };
+}
+
+// Wizard tail: verify -> smoke -> schedule (unless --skip-schedule), then a
+// post-deploy re-audit whose RED findings decide the exit code (Codex r1 #2).
+// The re-audit runs with --skip-schedule too, so an existing cron whose
+// function is still missing/unverifiable never ends in "success".
+// Exit 15 = unresolved RED audit findings. deps are test seams.
+async function finishInstall({ flags, projectRef, secrets, guard }, deps = {}) {
+  const d = {
+    verifyDeployed,
+    smokeTestFunction,
+    applySchedule,
+    verifyRumenOutcomes: (a) => preconditions.verifyRumenOutcomes(a),
+    printVerifyReport: (v, k) => preconditions.printVerifyReport(v, k),
+    runRumenAudit,
+    ...deps
+  };
+  if (!flags.skipSchedule) {
+    // supabase-cron-fixes 2026-12-08: deploy -> verify -> smoke -> schedule.
+    // Every function that gets a cron must be in the deployed function list
+    // and answer something other than 404 before its cron is created.
+    let verifiedSlugs = [];
+    if (!flags.dryRun) {
+      const v = await d.verifyDeployed(projectRef, SCHEDULED_FUNCTIONS);
+      if (!v.ok) return 13;
+      for (const slug of SCHEDULED_FUNCTIONS.filter((x) => x !== 'rumen-tick')) {
+        const smoke = await d.smokeTestFunction(projectRef, secrets, slug);
+        if (!smoke.ok) return 8;
+      }
+      verifiedSlugs = v.verified;
+    }
+    if (!(await d.applySchedule(projectRef, secrets, flags.dryRun, { verifiedSlugs }))) return 9;
+    // v0.6.9: post-write outcome verification. Confirms cron.job has the
+    // active rumen-tick row. Doesn't poll for the first 15-min tick — that's
+    // too long for an interactive wizard — but tells the user the exact
+    // query to run after waiting if they want firing-confirmation.
+    if (!flags.dryRun) {
+      const verify = await d.verifyRumenOutcomes({ secrets });
+      d.printVerifyReport(verify, 'rumen');
+      if (!verify.ok) return 11;
+    }
+  } else {
+    process.stdout.write('→ Skipping pg_cron schedule (per --skip-schedule) ✓\n');
+  }
+
+  if (!flags.dryRun) {
+    const after = await d.runRumenAudit(projectRef, secrets, false, guard, {
+      label: 'Re-audit after deploy: checking every rumen cron has a verified function...'
+    });
+    const blocking = (after && after.blocking) || [];
+    if (!after || !after.ok || blocking.length > 0) {
+      process.stderr.write(
+        `\n[init --rumen] unresolved RED audit findings (${blocking.length || (after && after.error) || 'audit failed'}) — ` +
+        'the install is NOT complete. Fix the items above (or remove orphan crons with --cleanup) and re-run.\n'
+      );
+      return 15;
+    }
+  }
+  return 0;
 }
 
 async function main(argv) {
@@ -1366,12 +1480,9 @@ async function main(argv) {
     );
     return 12;
   }
-  const dbRef = rumenGuard.projectRefFromDatabaseUrl(secrets.DATABASE_URL);
-  if (dbRef && dbRef !== projectRef) {
-    process.stderr.write(
-      `\nREFUSED: DATABASE_URL points at project "${dbRef}" but SUPABASE_URL is project "${projectRef}". ` +
-      'The wizard would write tables/crons into one project and deploy functions to another. Nothing was changed.\n'
-    );
+  const dbCheck = checkDatabaseIdentity(secrets.DATABASE_URL, projectRef);
+  if (!dbCheck.ok) {
+    process.stderr.write(`\n${dbCheck.message}\n`);
     return 12;
   }
   const guard = guardTarget({ targetRef: projectRef, flags });
@@ -1450,7 +1561,10 @@ async function main(argv) {
   // actually live on the user's project. Non-blocking on failure (probe
   // errors get logged inline; main flow continues).
   if (!flags.dryRun) {
-    await runRumenAudit(projectRef, secrets, flags.dryRun, guard);
+    const initialAudit = await runRumenAudit(projectRef, secrets, flags.dryRun, guard);
+    if (initialAudit.blocking.length > 0 || !initialAudit.ok) {
+      process.stdout.write('    → RED findings are re-checked after the deploy step; the install fails if any remain.\n');
+    }
   }
 
   if (!(await applyRumenTables(secrets, flags.dryRun))) return 5;
@@ -1473,34 +1587,8 @@ async function main(argv) {
 
   if (!setFunctionSecrets(secrets, flags.dryRun)) return 7;
   if (!(await testFunction(projectRef, secrets, flags.dryRun))) return 8;
-  if (!flags.skipSchedule) {
-    // supabase-cron-fixes 2026-12-08: deploy -> verify -> smoke -> schedule.
-    // Every function that gets a cron must be in the deployed function list
-    // and answer something other than 404 before its cron is created.
-    let verifiedSlugs = [];
-    if (!flags.dryRun) {
-      const v = await verifyDeployed(projectRef, SCHEDULED_FUNCTIONS);
-      if (!v.ok) return 13;
-      for (const slug of SCHEDULED_FUNCTIONS.filter((x) => x !== 'rumen-tick')) {
-        const smoke = await smokeTestFunction(projectRef, secrets, slug);
-        if (!smoke.ok) return 8;
-      }
-      verifiedSlugs = v.verified;
-    }
-    if (!(await applySchedule(projectRef, secrets, flags.dryRun, { verifiedSlugs }))) return 9;
-    // v0.6.9: post-write outcome verification. Confirms cron.job has the
-    // active rumen-tick row. Doesn't poll for the first 15-min tick — that's
-    // too long for an interactive wizard — but tells the user the exact
-    // query to run after waiting if they want firing-confirmation.
-    if (!flags.dryRun) {
-      const verify = await preconditions.verifyRumenOutcomes({ secrets });
-      preconditions.printVerifyReport(verify, 'rumen');
-      if (!verify.ok) return 11;
-    }
-  } else {
-    process.stdout.write('→ Skipping pg_cron schedule (per --skip-schedule) ✓\n');
-  }
-
+  const finished = await finishInstall({ flags, projectRef, secrets, guard });
+  if (finished !== 0) return finished;
   printNextSteps(projectRef, vaultResult, llmResult, flags.skipSchedule);
   return 0;
 }
@@ -1542,3 +1630,6 @@ module.exports._applySchedule = applySchedule;
 module.exports._runOnlyFunctions = runOnlyFunctions;
 module.exports._runCleanup = runCleanup;
 module.exports._SCHEDULED_FUNCTIONS = SCHEDULED_FUNCTIONS;
+module.exports._finishInstall = finishInstall;
+module.exports._checkDatabaseIdentity = checkDatabaseIdentity;
+module.exports._runRumenAudit = runRumenAudit;

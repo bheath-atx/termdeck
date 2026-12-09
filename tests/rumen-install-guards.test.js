@@ -585,17 +585,428 @@ test('main: bad flag combos and invalid --project-ref exit 3 before doing anythi
   assert.equal((await quiet(() => initRumen(['--only-functions', 'doctrine-scan', '--project-ref', 'BAD']))).value, 3);
 });
 
-test('init-rumen source: full flow verifies + smoke-tests before applySchedule and guards before link', () => {
+test('init-rumen source: full flow guards (project + DB identity) before writes, then finishInstall', () => {
   const src = fs.readFileSync(path.join(repoRoot, 'packages', 'cli', 'src', 'init-rumen.js'), 'utf-8');
   const mainBody = src.slice(src.indexOf('async function main('));
+  const iDb = mainBody.indexOf('checkDatabaseIdentity(secrets.DATABASE_URL');
   const iGuard = mainBody.indexOf('const guard = guardTarget(');
   const iVault = mainBody.indexOf('ensureVaultSecrets(');
   const iLink = mainBody.indexOf('await link(');
-  const iVerify = mainBody.indexOf('verifyDeployed(projectRef, SCHEDULED_FUNCTIONS)');
-  const iSmoke = mainBody.indexOf('smokeTestFunction(');
-  const iSched = mainBody.indexOf('applySchedule(projectRef');
+  const iDeploy = mainBody.indexOf('deployFunctions(resolved.version');
+  const iFinish = mainBody.indexOf('finishInstall(');
   assert.ok(iGuard > 0 && iGuard < iVault && iGuard < iLink, 'guard must run before any write');
+  assert.ok(iDb > 0 && iDb < iVault && iDb < iLink, 'DB identity check before any write');
+  assert.ok(iDeploy > 0 && iDeploy < iFinish, 'finishInstall after deploy');
+  const fin = src.slice(src.indexOf('async function finishInstall('), src.indexOf('async function main('));
+  const iVerify = fin.indexOf('verifyDeployed(projectRef, SCHEDULED_FUNCTIONS)');
+  const iSmoke = fin.indexOf('smokeTestFunction(');
+  const iSched = fin.indexOf('applySchedule(projectRef');
   assert.ok(iVerify > 0 && iVerify < iSched, 'verify before schedule');
   assert.ok(iSmoke > 0 && iSmoke < iSched, 'smoke before schedule');
-  assert.match(mainBody, /verifiedSlugs/);
+  assert.match(fin, /verifiedSlugs/);
+});
+
+// ═══ Codex r1 fixes (FIX-BRIEF-B1-r1) ═══════════════════════════════════════
+
+// ── r1 #1: --cleanup keeps Vault secrets still used by surviving crons ─────
+
+// Tiny in-memory cron.job + vault.secrets model that interprets exactly the
+// statements runCleanup sends, so the shared-key case is behavioural.
+function cleanupDb({ jobs, secrets }) {
+  const state = { jobs: jobs.map((j) => ({ ...j })), secrets: [...secrets], log: [] };
+  const names = guard.RUMEN_CRON_JOBS.map((j) => j.jobname);
+  state.client = {
+    async query(sql, params) {
+      state.log.push(sql);
+      if (sql === 'begin' || sql === 'commit' || sql === 'rollback') return { rows: [] };
+      if (sql.startsWith('select cron.unschedule')) {
+        state.jobs = state.jobs.filter((j) => !names.includes(j.jobname));
+        return { rows: [] };
+      }
+      if (sql.startsWith('delete from vault.secrets')) {
+        assert.match(sql, /not exists \(select 1 from cron\.job j where strpos\(j\.command, s\.name\) > 0\)/);
+        state.secrets = state.secrets.filter((n) =>
+          !guard.RUMEN_VAULT_SECRETS.includes(n) || state.jobs.some((j) => j.command.includes(n)));
+        return { rows: [] };
+      }
+      if (sql === guard.RETAINED_SECRETS_SQL) {
+        const rows = [];
+        for (const n of params[0]) {
+          if (!state.secrets.includes(n)) continue;
+          const using = state.jobs.filter((j) => j.command.includes(n)).map((j) => j.jobname).sort();
+          if (using.length) rows.push({ name: n, jobs: using });
+        }
+        return { rows };
+      }
+      if (/select jobname from cron\.job where jobname = any/.test(sql)) {
+        return { rows: state.jobs.filter((j) => params[0].includes(j.jobname)).map((j) => ({ jobname: j.jobname })) };
+      }
+      throw new Error(`unexpected SQL in cleanup model: ${sql}`);
+    },
+    async end() {}
+  };
+  return state;
+}
+
+const vaultCmd = (slug, secret) =>
+  `select net.http_post(url := 'https://${REF_A}.supabase.co/functions/v1/${slug}', headers := jsonb_build_object('Authorization', 'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = '${secret}')))`;
+
+async function runCleanupApply(state) {
+  const flags = initRumen._parseFlags(['--cleanup', '--apply', '--include-vault', '--project-ref', REF_A]);
+  return quiet(() => initRumen._runCleanup(flags, {
+    guardTarget: () => ({ ok: true, targetRef: REF_A, errors: [] }),
+    secrets: { DATABASE_URL: dbUrlFor(REF_A) },
+    ask: async () => REF_A,
+    pgConnect: async () => state.client
+  }));
+}
+
+test('r1#1 --cleanup --include-vault: secret still used by a surviving custom cron is kept + reported; repeat is a no-op', async () => {
+  const state = cleanupDb({
+    jobs: [
+      { jobname: 'rumen-tick', command: vaultCmd('rumen-tick', 'rumen_service_role_key') },
+      { jobname: 'graph-inference-tick', command: vaultCmd('graph-inference', 'graph_inference_service_role_key') },
+      { jobname: 'my-rumen-reinforce', command: vaultCmd('rumen-reinforce', 'rumen_service_role_key') }
+    ],
+    secrets: ['rumen_service_role_key', 'graph_inference_service_role_key', 'unrelated']
+  });
+  const first = await runCleanupApply(state);
+  assert.equal(first.value, 0);
+  assert.deepEqual(state.jobs.map((j) => j.jobname), ['my-rumen-reinforce'], 'custom cron survives');
+  assert.deepEqual(state.secrets.sort(), ['rumen_service_role_key', 'unrelated'], 'shared key retained, unused one deleted');
+  assert.match(first.out, /kept Vault secret rumen_service_role_key: still referenced by surviving cron job\(s\) my-rumen-reinforce/);
+  const iVaultDel = state.log.findIndex((q) => q.startsWith('delete from vault.secrets'));
+  const iCommit = state.log.indexOf('commit');
+  const iRetained = state.log.indexOf(guard.RETAINED_SECRETS_SQL);
+  assert.ok(state.log[0] === 'begin' && iVaultDel > 0 && iRetained > iVaultDel && iCommit > iRetained, 'consumer check inside the transaction');
+
+  const second = await runCleanupApply(state);
+  assert.equal(second.value, 0);
+  assert.deepEqual(state.secrets.sort(), ['rumen_service_role_key', 'unrelated'], 'repeat cleanup changes nothing');
+  assert.match(second.out, /kept Vault secret rumen_service_role_key/);
+});
+
+test('r1#1 --cleanup --include-vault: with no surviving consumer both rumen secrets go', async () => {
+  const state = cleanupDb({
+    jobs: [
+      { jobname: 'rumen-tick', command: vaultCmd('rumen-tick', 'rumen_service_role_key') },
+      { jobname: 'doctrine-scan', command: vaultCmd('doctrine-scan', 'rumen_service_role_key') },
+      { jobname: 'unrelated-job', command: 'select 1' }
+    ],
+    secrets: ['rumen_service_role_key', 'graph_inference_service_role_key']
+  });
+  const r = await runCleanupApply(state);
+  assert.equal(r.value, 0);
+  assert.deepEqual(state.secrets, []);
+  assert.deepEqual(state.jobs.map((j) => j.jobname), ['unrelated-job']);
+  assert.doesNotMatch(r.out, /kept Vault secret/);
+});
+
+// ── r1 #2: unverifiable existing cron is RED; caller completion obeys audit ─
+
+test('r1#2 audit-upgrade: existing cron + function listing unavailable → blocking (ok=false), not skipped', async () => {
+  const fakeClient = { async query() { return { rows: [{ present: 1 }] }; } };
+  const cronProbes = PROBES.filter((p) => p.cronFor);
+  assert.equal(cronProbes.length, 3);
+  const r = await auditUpgrade({
+    pgClient: fakeClient,
+    projectRef: REF_A,
+    probes: cronProbes,
+    projectGuard: { ok: true },
+    deferCronApply: true,
+    _listFunctions: async () => ({ ok: false, slugs: [], error: 'Management API returned HTTP 500' })
+  });
+  assert.equal(r.present.length, 3);
+  const cronBlocking = r.blocking.filter((b) => b.unverified);
+  assert.ok(cronBlocking.length > 0, `expected unverified cron blockers, got ${JSON.stringify(r.blocking)}`);
+  assert.equal(r.ok, false);
+  assert.ok(!r.skipped.some((s) => /could not verify function/.test(s.reason)), 'not demoted to skipped');
+  assert.match(cronBlocking[0].reason, /HTTP 500/);
+});
+
+function finishDeps(over = {}) {
+  const calls = [];
+  const base = {
+    verifyDeployed: async (ref, slugs) => { calls.push('verify'); return { ok: true, verified: slugs, missing: [], unverifiable: [] }; },
+    smokeTestFunction: async (ref, s, slug) => { calls.push(`smoke:${slug}`); return { ok: true }; },
+    applySchedule: async () => { calls.push('schedule'); return true; },
+    verifyRumenOutcomes: async () => { calls.push('outcomes'); return { ok: true }; },
+    printVerifyReport: () => {},
+    runRumenAudit: async () => { calls.push('reaudit'); return { ok: true, blocking: [] }; }
+  };
+  return { calls, deps: { ...base, ...over } };
+}
+const finishArgs = (argv) => ({ flags: initRumen._parseFlags(argv), projectRef: REF_A, secrets: {}, guard: { ok: true } });
+
+test('r1#2 finishInstall: clean re-audit → 0, re-audit runs after schedule', async () => {
+  const { calls, deps } = finishDeps();
+  const { value } = await quiet(() => initRumen._finishInstall(finishArgs([]), deps));
+  assert.equal(value, 0);
+  assert.ok(calls.indexOf('reaudit') > calls.indexOf('schedule'));
+});
+
+test('r1#2 finishInstall: unresolved RED after deploy → nonzero (15)', async () => {
+  const { deps } = finishDeps({
+    runRumenAudit: async () => ({ ok: false, blocking: [{ name: 'doctrine-scan-cron', reason: 'not deployed' }] })
+  });
+  const { value, err } = await quiet(() => initRumen._finishInstall(finishArgs([]), deps));
+  assert.equal(value, 15);
+  assert.match(err, /unresolved RED audit findings/);
+});
+
+test('r1#2 finishInstall --skip-schedule: still re-audits; RED → 15, never schedules', async () => {
+  const { calls, deps } = finishDeps({
+    runRumenAudit: async () => { calls.push('reaudit'); return { ok: false, blocking: [{ name: 'x', reason: 'unverified', unverified: true }] }; }
+  });
+  const { value } = await quiet(() => initRumen._finishInstall(finishArgs(['--skip-schedule']), deps));
+  assert.equal(value, 15);
+  assert.deepEqual(calls, ['reaudit']);
+});
+
+test('r1#2 finishInstall --skip-schedule: clean re-audit → 0', async () => {
+  const { calls, deps } = finishDeps();
+  const { value } = await quiet(() => initRumen._finishInstall(finishArgs(['--skip-schedule']), deps));
+  assert.equal(value, 0);
+  assert.deepEqual(calls, ['reaudit']);
+});
+
+test('r1#2 finishInstall: re-audit that cannot run (connect failure) is a failure, not success', async () => {
+  const { deps } = finishDeps({ runRumenAudit: async () => ({ ok: false, blocking: [], error: 'connect failed: ECONNREFUSED' }) });
+  const { value } = await quiet(() => initRumen._finishInstall(finishArgs(['--skip-schedule']), deps));
+  assert.equal(value, 15);
+});
+
+test('r1#2 runRumenAudit: returns the audit outcome (blocking findings surface to the caller)', async () => {
+  const blocking = [{ name: 'doctrine-scan-cron', reason: 'cron exists but function could not be verified', unverified: true }];
+  const { value } = await quiet(() => initRumen._runRumenAudit(REF_A, { DATABASE_URL: 'x' }, false, { ok: true }, {
+    pgConnect: async () => ({ end: async () => {} }),
+    auditUpgrade: async () => ({ ok: false, probed: ['a'], present: [], missing: [], applied: [], skipped: [], errors: [], blocking })
+  }));
+  assert.equal(value.ok, false);
+  assert.deepEqual(value.blocking, blocking);
+  const conn = await quiet(() => initRumen._runRumenAudit(REF_A, { DATABASE_URL: 'x' }, false, { ok: true }, {
+    pgConnect: async () => { throw new Error('ECONNREFUSED'); }
+  }));
+  assert.equal(conn.value.ok, false);
+});
+
+// ── r1 #3: unreadable pin refuses ───────────────────────────────────────────
+
+test('r1#3 pin unreadable (EACCES) → guard refuses even with target allowlisted', () => {
+  const pinPath = path.join('/work', guard.PIN_FILENAME);
+  const fakeFs = {
+    lstatSync: (p) => { if (p === pinPath) return {}; const e = new Error('nope'); e.code = 'ENOENT'; throw e; },
+    readFileSync: (p) => { const e = new Error(`EACCES: permission denied, open '${p}'`); e.code = 'EACCES'; throw e; },
+    existsSync: () => false
+  };
+  const pin = guard.findPinFile({ cwd: '/work', homedir: '/home/x', _fs: fakeFs });
+  assert.ok(pin && pin.error, 'pin error surfaced');
+  assert.match(pin.error, /EACCES/);
+  const g = guard.resolveProjectGuard({ targetRef: REF_A, cliAllow: [REF_A], cwd: '/work', homedir: '/home/x', _fs: fakeFs });
+  assert.equal(g.ok, false);
+  assert.match(g.errors.join('\n'), new RegExp(`cannot read pin file ${pinPath.replace(/[.]/g, '\\.')}`));
+});
+
+test('r1#3 pin is a broken symlink → guard refuses (real filesystem)', () => {
+  const dir = tmpdir('rumen-pin-broken-');
+  const home = tmpdir('rumen-home-');
+  fs.symlinkSync(path.join(dir, 'does-not-exist'), path.join(dir, guard.PIN_FILENAME));
+  const g = guard.resolveProjectGuard({ targetRef: REF_A, cliAllow: [REF_A], cwd: dir, homedir: home });
+  assert.equal(g.ok, false);
+  assert.match(g.errors.join('\n'), /broken symlink/);
+});
+
+test('r1#3 pin unreadable on the real filesystem (chmod 000) → refuses', { skip: process.getuid && process.getuid() === 0 }, () => {
+  const dir = tmpdir('rumen-pin-eacces-');
+  const home = tmpdir('rumen-home-');
+  const p = path.join(dir, guard.PIN_FILENAME);
+  fs.writeFileSync(p, `${REF_A}\n`);
+  fs.chmodSync(p, 0o000);
+  try {
+    const g = guard.resolveProjectGuard({ targetRef: REF_A, cliAllow: [REF_A], cwd: dir, homedir: home });
+    assert.equal(g.ok, false);
+    assert.match(g.errors.join('\n'), /EACCES/);
+  } finally {
+    fs.chmodSync(p, 0o600);
+  }
+});
+
+test('r1#3 inaccessible parent directory (EACCES on lstat) → refuses, not "absent"', () => {
+  const fakeFs = {
+    lstatSync: () => { const e = new Error('permission denied'); e.code = 'EACCES'; throw e; },
+    readFileSync: () => { throw new Error('should not read'); },
+    existsSync: () => false
+  };
+  const g = guard.resolveProjectGuard({ targetRef: REF_A, cliAllow: [REF_A], cwd: '/locked', homedir: '/home/x', _fs: fakeFs });
+  assert.equal(g.ok, false);
+  assert.match(g.errors.join('\n'), /cannot inspect pin file/);
+});
+
+test('r1#3 absent pin (ENOENT everywhere) still passes with allowlist', () => {
+  const dir = tmpdir('rumen-pin-none-');
+  const home = tmpdir('rumen-home-');
+  const g = guard.resolveProjectGuard({ targetRef: REF_A, cliAllow: [REF_A], cwd: dir, homedir: home });
+  assert.equal(g.ok, true, g.errors.join('; '));
+});
+
+// ── r1 #4: DB identity must be established ──────────────────────────────────
+
+test('r1#4 checkDatabaseIdentity: unknown hosts refused; mismatch refused; match passes', () => {
+  for (const url of [
+    'postgresql://postgres:pw@10.0.0.5:5432/postgres',
+    'postgresql://postgres:pw@my-proxy.internal:6543/postgres',
+    'postgresql://postgres:pw@aws-0-us-east-1.pooler.supabase.com:6543/postgres', // pooler without postgres.<ref>
+    'not a url',
+    '',
+    undefined
+  ]) {
+    const r = initRumen._checkDatabaseIdentity(url, REF_A);
+    assert.equal(r.ok, false, String(url));
+    assert.match(r.message, /cannot tell which Supabase project DATABASE_URL points at/);
+  }
+  const mis = initRumen._checkDatabaseIdentity(`postgresql://postgres:pw@db.${REF_B}.supabase.co:5432/postgres`, REF_A);
+  assert.equal(mis.ok, false);
+  assert.match(mis.message, new RegExp(`points at project "${REF_B}"`));
+  assert.equal(initRumen._checkDatabaseIdentity(`postgresql://postgres:pw@db.${REF_A}.supabase.co:5432/postgres`, REF_A).ok, true);
+  assert.equal(initRumen._checkDatabaseIdentity(dbUrlFor(REF_A), REF_A).ok, true);
+});
+
+// ── r1 #5: health/doctor never pass on missing evidence ─────────────────────
+
+test('r1#5 health: listing OK + slug deployed + gateway 404s → warn (independent signal)', async () => {
+  const r = await guard.findOrphanCrons({
+    pgClient: orphanClient([cronRow('doctrine-scan', REF_A, 'doctrine-scan')], { n404: 12 }),
+    projectRef: REF_A, listing: { ok: true, slugs: ['doctrine-scan'] }
+  });
+  assert.equal(r.orphans.length, 0);
+  const c = await health._checkOrphanCrons({}, { _orphanCronProbe: async () => r });
+  assert.equal(c.status, 'warn');
+  assert.match(c.detail, /12 "function not found"/);
+  assert.match(c.detail, /not attributed/);
+});
+
+test('r1#5 health: listing unavailable, 0 404s → warn UNKNOWN (never pass)', async () => {
+  const r = await guard.findOrphanCrons({
+    pgClient: orphanClient([cronRow('rumen-tick', REF_A, 'rumen-tick')], { n404: 0 }),
+    projectRef: REF_A, listing: { ok: false, slugs: [], error: 'SUPABASE_ACCESS_TOKEN not set' }
+  });
+  const c = await health._checkOrphanCrons({}, { _orphanCronProbe: async () => r });
+  assert.equal(c.status, 'warn');
+  assert.match(c.detail, /UNKNOWN/);
+  assert.match(c.detail, /SUPABASE_ACCESS_TOKEN not set/);
+});
+
+test('r1#5 health: net._http_response unreadable with crons present → warn UNKNOWN', async () => {
+  const client = {
+    async query(sql) {
+      if (sql.includes('from cron.job')) return { rows: [cronRow('rumen-tick', REF_A, 'rumen-tick')] };
+      if (sql.includes('net._http_response')) throw new Error('permission denied for schema net');
+      return { rows: [] };
+    }
+  };
+  const r = await guard.findOrphanCrons({ pgClient: client, projectRef: REF_A, listing: { ok: true, slugs: ['rumen-tick'] } });
+  assert.equal(r.gateway404s, null);
+  const sum = health._summarizeOrphanResult(r);
+  assert.equal(sum.status, 'warn');
+  assert.match(sum.why, /gateway 404 evidence unavailable.*permission denied/);
+});
+
+test('r1#5 health: fully verified + 0 404s → pass', () => {
+  const sum = health._summarizeOrphanResult({
+    ok: true, crons: [{ jobname: 'rumen-tick', slug: 'rumen-tick', ref: REF_A }], orphans: [], unverified: [], gateway404s: 0
+  });
+  assert.equal(sum.status, 'pass');
+});
+
+// ── r1 #6: templated URLs + multiple targets ────────────────────────────────
+
+const templatedCmd = (slug) =>
+  `select net.http_post(url := current_setting('app.settings.supabase_url') || '/functions/v1/${slug}', headers := '{}'::jsonb)`;
+
+test('r1#6 parseCronFunctionTargets: templated URL and multiple targets per command', () => {
+  assert.deepEqual(guard.parseCronFunctionTargets(templatedCmd('doctrine-scan')), [{ slug: 'doctrine-scan', ref: null, templated: true }]);
+  const multi = `select net.http_post(url := 'https://${REF_A}.supabase.co/functions/v1/rumen-tick'); ` +
+    `select net.http_post(url := 'https://${REF_B}.supabase.co/functions/v1/graph-inference');`;
+  assert.deepEqual(guard.parseCronFunctionTargets(multi), [
+    { slug: 'rumen-tick', ref: REF_A, templated: false },
+    { slug: 'graph-inference', ref: REF_B, templated: false }
+  ]);
+  assert.deepEqual(guard.parseCronFunctionTargets('select 1'), []);
+});
+
+test('r1#6 findOrphanCrons: templated undeployed target is an orphan, templated deployed one is unverified, never dropped', async () => {
+  const rows = [
+    { jobid: 1, jobname: 'doctrine-scan', active: true, command: templatedCmd('doctrine-scan') },
+    { jobid: 2, jobname: 'rumen-tick', active: true, command: templatedCmd('rumen-tick') }
+  ];
+  const r = await guard.findOrphanCrons({ pgClient: orphanClient(rows), projectRef: REF_A, listing: { ok: true, slugs: ['rumen-tick'] } });
+  assert.deepEqual(r.orphans.map((o) => o.jobname), ['doctrine-scan']);
+  assert.deepEqual(r.unverified.map((u) => u.jobname), ['rumen-tick']);
+  assert.match(r.unverified[0].reason, /built at runtime/);
+  assert.equal(health._summarizeOrphanResult(r).status, 'warn');
+});
+
+test('r1#6 findOrphanCrons: second target in one command is checked (other-project orphan)', async () => {
+  const command = `select net.http_post(url := 'https://${REF_A}.supabase.co/functions/v1/rumen-tick'); ` +
+    `select net.http_post(url := 'https://${REF_B}.supabase.co/functions/v1/rumen-tick');`;
+  const r = await guard.findOrphanCrons({
+    pgClient: orphanClient([{ jobid: 1, jobname: 'combo', active: true, command }]),
+    projectRef: REF_A, listing: { ok: true, slugs: ['rumen-tick'] }
+  });
+  assert.equal(r.crons.length, 2);
+  assert.equal(r.orphans.length, 1);
+  assert.match(r.orphans[0].reason, new RegExp(`posts to project "${REF_B}"`));
+});
+
+test('r1#6 findOrphanCrons: net.http_post with an unparseable function URL is surfaced as unverified', async () => {
+  const command = "select net.http_post(url := current_setting('app.fn_url'), headers := '{}'::jsonb) -- supabase functions";
+  const r = await guard.findOrphanCrons({
+    pgClient: orphanClient([{ jobid: 9, jobname: 'mystery', active: true, command }]),
+    projectRef: REF_A, listing: { ok: true, slugs: [] }
+  });
+  assert.equal(r.unverified.length, 1);
+  assert.equal(r.unverified[0].slug, null);
+  assert.equal(health._summarizeOrphanResult(r).status, 'warn');
+});
+
+test('r1#5/#6 doctor: unverified/templated target is warn (not pass); gateway 404s get their own row', async () => {
+  const doctor = require(path.join(repoRoot, 'packages', 'cli', 'src', 'doctor.js'));
+  const home = tmpdir('rumen-doctor-');
+  const secretsPath = path.join(home, 'secrets.env');
+  fs.writeFileSync(secretsPath, 'DATABASE_URL=x\n');
+  const rows = [
+    cronRow('rumen-tick', REF_A, 'rumen-tick'),
+    { jobid: 2, jobname: 'doctrine-scan', active: true, command: templatedCmd('doctrine-scan') }
+  ];
+  const base = orphanClient(rows, { n404: 7 });
+  const client = {
+    async query(sql) {
+      if (sql.includes('from cron.job') || sql.includes('net._http_response') || /job_run_details/.test(sql)) return base.query(sql);
+      return { rows: [{ exists: true }] };
+    },
+    async end() {}
+  };
+  const res = await doctor._runSchemaCheck({
+    secretsPath,
+    secrets: { DATABASE_URL: `postgresql://postgres:pw@db.${REF_A}.supabase.co:5432/postgres` },
+    _pgClient: client,
+    mnestraVersion: '0.4.0',
+    _functionListing: { ok: true, slugs: ['rumen-tick', 'doctrine-scan'] }
+  });
+  const sec = res.sections.find((x) => x.name === 'Edge Function crons');
+  assert.ok(sec, 'section present');
+  const byLabel = Object.fromEntries(sec.checks.map((c) => [c.label, c.status]));
+  assert.equal(byLabel['cron rumen-tick -> rumen-tick'], 'pass');
+  assert.equal(byLabel['cron doctrine-scan -> doctrine-scan'], 'warn', JSON.stringify(sec.checks));
+  assert.equal(byLabel['gateway "function not found" 404s (24h, project-wide)'], 'fail');
+});
+
+// ── NIT: mode-specific prerequisites ───────────────────────────────────────
+
+test('r1 NIT: help lists prerequisites per mode', () => {
+  const h = initRumen._HELP;
+  assert.match(h, /Prerequisites by mode:/);
+  assert.match(h, /--only-functions:\s+Supabase CLI \+ SUPABASE_ACCESS_TOKEN[^]*No Deno/);
+  assert.match(h, /--cleanup:\s+DATABASE_URL/);
+  assert.doesNotMatch(h, /^Requires: `termdeck init --mnestra`/m);
 });

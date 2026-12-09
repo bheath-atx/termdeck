@@ -616,27 +616,45 @@ async function checkDoctrineProposedStale(config, options) {
 const ORPHAN_LISTING_TTL_MS = 10 * 60 * 1000;
 let _orphanListingCache = null; // { ref, at, listing }
 
+// Codex r1 #5: every evidence source is reported on its own. Gateway 404s
+// count even when the function listing succeeded (they are project-wide and
+// unattributed — net._http_response stores no URL), and evidence that could
+// not be gathered is "unknown" (warn), never pass.
 function summarizeOrphanResult(r) {
   if (!r || !r.ok) {
     return { status: 'warn', why: (r && r.error) || 'cron.job unreadable' };
   }
-  if (r.orphans.length > 0) {
-    const list = r.orphans.map((o) => `${o.jobname} -> ${o.slug}: ${o.reason}`).join('; ');
-    return {
-      status: 'warn',
-      why: `${r.orphans.length} cron job(s) call an Edge Function that is not deployed — ${list}. ` +
-        'Deploy: termdeck init --rumen --only-functions <slug> --project-ref <ref>; or remove: termdeck init --rumen --cleanup --project-ref <ref>'
-    };
+  const crons = Array.isArray(r.crons) ? r.crons : [];
+  const orphans = Array.isArray(r.orphans) ? r.orphans : [];
+  const unverified = Array.isArray(r.unverified) ? r.unverified : [];
+  const parts = [];
+  if (orphans.length > 0) {
+    parts.push(
+      `${orphans.length} cron job(s) call an Edge Function that is not deployed — ` +
+      orphans.map((o) => `${o.jobname} -> ${o.slug}: ${o.reason}`).join('; ') +
+      '. Deploy: termdeck init --rumen --only-functions <slug> --project-ref <ref>; or remove: termdeck init --rumen --cleanup --project-ref <ref>'
+    );
   }
-  if (r.unverified.length > 0 && r.gateway404s && r.gateway404s > 0) {
-    return {
-      status: 'warn',
-      why: `${r.gateway404s} "function not found" HTTP 404 response(s) in net._http_response in the last 24h; ` +
-        `cron jobs calling Edge Functions: ${r.unverified.map((u) => `${u.jobname} -> ${u.slug}`).join(', ')}. ` +
-        'Set SUPABASE_ACCESS_TOKEN so the deployed-function list can name the orphan.'
-    };
+  if (typeof r.gateway404s === 'number' && r.gateway404s > 0) {
+    parts.push(
+      `${r.gateway404s} "function not found" HTTP 404 response(s) in net._http_response in the last 24h ` +
+      '(project-wide, not attributed to a specific cron — pg_net does not store the URL)'
+    );
   }
-  return { status: 'pass' };
+  if (unverified.length > 0) {
+    parts.push(
+      `UNKNOWN: ${unverified.length} cron target(s) could not be verified — ` +
+      unverified.map((u) => `${u.jobname} -> ${u.slug || '?'}: ${u.reason || 'unverified'}`).join('; ') +
+      '. Set SUPABASE_ACCESS_TOKEN so the deployed-function list can be read.'
+    );
+  }
+  if (r.gateway404s === null && (crons.length > 0 || unverified.length > 0)) {
+    parts.push(
+      `UNKNOWN: gateway 404 evidence unavailable (net._http_response unreadable${r.gateway404Error ? `: ${r.gateway404Error}` : ''})`
+    );
+  }
+  if (parts.length === 0) return { status: 'pass' };
+  return { status: 'warn', why: parts.join(' | ') };
 }
 
 async function checkOrphanCrons(config, options) {

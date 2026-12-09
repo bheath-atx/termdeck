@@ -267,7 +267,8 @@ function parseArgv(argv) {
 //
 // Returns `{ skipped, sections, passed, total, hasGaps, error? }` where
 // `sections` is an ordered list of `{ name, checks: [{ label, status, hint? }] }`.
-// `status` is one of 'pass' | 'fail'. A `skipped: true` result short-circuits
+// `status` is one of 'pass' | 'fail' | 'warn' (warn = could not verify;
+// counted as not passed). A `skipped: true` result short-circuits
 // rendering with an informational note.
 
 const SCHEMA_QUERIES = {
@@ -519,9 +520,12 @@ async function _runSchemaCheck(opts = {}) {
           cronSection.push({ label: 'cron.job readable', status: 'fail', hint: r.error });
         }
       } else {
+        // Codex r1 #5: 'pass' only for a target positively verified in the
+        // deployed list; unverified targets are 'warn' (unknown). Gateway
+        // 404s are their own, project-wide (unattributed) row.
         for (const c of r.crons) {
-          const orphan = r.orphans.find((o) => o.jobname === c.jobname);
-          const unverified = r.unverified.find((u) => u.jobname === c.jobname);
+          const orphan = r.orphans.find((o) => o.jobname === c.jobname && o.slug === c.slug);
+          const unverified = r.unverified.find((u) => u.jobname === c.jobname && u.slug === c.slug);
           if (orphan) {
             cronSection.push({
               label: `cron ${c.jobname} -> ${c.slug}`,
@@ -529,17 +533,30 @@ async function _runSchemaCheck(opts = {}) {
               hint: `${orphan.reason}. Deploy: termdeck init --rumen --only-functions ${c.slug} --project-ref ${projectRef}  |  or remove: termdeck init --rumen --cleanup --project-ref ${projectRef}`,
             });
           } else if (unverified) {
-            const has404 = r.gateway404s && r.gateway404s > 0;
             cronSection.push({
               label: `cron ${c.jobname} -> ${c.slug}`,
-              status: has404 ? 'fail' : 'pass',
-              hint: has404
-                ? `${r.gateway404s} "function not found" 404(s) in net._http_response (24h) and the deployed-function list is unavailable (${listing.error || 'no SUPABASE_ACCESS_TOKEN'}) — export SUPABASE_ACCESS_TOKEN and re-run doctor to name the orphan`
-                : `function list unavailable (${listing.error || 'no SUPABASE_ACCESS_TOKEN'}); no gateway 404s in 24h`,
+              status: 'warn',
+              hint: `UNKNOWN — ${unverified.reason || 'could not verify'}; export SUPABASE_ACCESS_TOKEN and re-run doctor`,
             });
           } else {
             cronSection.push({ label: `cron ${c.jobname} -> ${c.slug}`, status: 'pass', hint: '' });
           }
+        }
+        for (const u of r.unverified.filter((x) => !x.slug)) {
+          cronSection.push({ label: `cron ${u.jobname} -> (unparsed URL)`, status: 'warn', hint: `UNKNOWN — ${u.reason}` });
+        }
+        if (typeof r.gateway404s === 'number' && r.gateway404s > 0) {
+          cronSection.push({
+            label: 'gateway "function not found" 404s (24h, project-wide)',
+            status: 'fail',
+            hint: `${r.gateway404s} in net._http_response — not attributed to a cron (pg_net stores no URL); something on this project is calling an undeployed Edge Function`,
+          });
+        } else if (r.gateway404s === null && (r.crons.length > 0 || r.unverified.length > 0)) {
+          cronSection.push({
+            label: 'gateway 404 evidence (net._http_response)',
+            status: 'warn',
+            hint: `UNKNOWN — unreadable${r.gateway404Error ? `: ${r.gateway404Error}` : ''}`,
+          });
         }
       }
     } catch (err) {
@@ -592,6 +609,11 @@ function renderSchemaResult(result, c) {
     for (const check of section.checks) {
       if (check.status === 'pass') {
         out.push(`    ${c.green('✓')} ${check.label}`);
+      } else if (check.status === 'warn') {
+        out.push(`    ${c.yellow('?')} ${check.label}`);
+        if (check.hint) {
+          out.push(`        ${c.dim(check.hint)}`);
+        }
       } else {
         out.push(`    ${c.yellow('✗')} ${check.label}`);
         if (check.hint) {

@@ -706,9 +706,15 @@ async function auditUpgrade({
               `${target.cronFor} --project-ref ${projectRef || '<ref>'}  — or remove the cron: termdeck init --rumen --cleanup`
           });
         } else if (!deployed) {
-          skipped.push({
+          // Fail closed (Codex r1 #2): an existing cron whose target cannot be
+          // verified is exactly the state that hid the jizzard-brain 404s.
+          blocking.push({
             name: target.name,
-            reason: `cron present but could not verify function "${target.cronFor}" is deployed: ${listing && listing.error ? listing.error : 'unknown'}`
+            reason:
+              `cron exists but function "${target.cronFor}" could not be verified as deployed ` +
+              `(${listing && listing.error ? listing.error : 'unknown'}). Set SUPABASE_ACCESS_TOKEN (or \`supabase login\`) ` +
+              'and re-run; treat this as a possible 404 orphan until verified.',
+            unverified: true
           });
         }
         continue;

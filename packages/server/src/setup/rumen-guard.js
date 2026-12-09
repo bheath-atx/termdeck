@@ -75,12 +75,23 @@ function findPinFile({ cwd = process.cwd(), homedir = os.homedir(), _fs = fs } =
   }
   candidates.push(path.join(homedir, '.termdeck', PIN_FILENAME));
   for (const p of candidates) {
+    // Codex r1 #3: only a definite ENOENT on the entry itself means "no pin
+    // here". Anything else (EACCES on the file or a parent dir, a broken or
+    // looping symlink, a directory named like the pin) is a pin we cannot
+    // inspect — returned with `error` so the guard refuses instead of
+    // silently treating a mandatory pin as absent.
+    try {
+      _fs.lstatSync(p);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) continue;
+      return { path: p, ref: null, error: `cannot inspect pin file ${p}: ${err && err.code ? err.code : ''} ${err && err.message ? err.message : err}`.trim() };
+    }
     let raw;
     try {
-      if (!_fs.existsSync(p)) continue;
       raw = _fs.readFileSync(p, 'utf-8');
-    } catch (_err) {
-      continue;
+    } catch (err) {
+      const why = err && err.code === 'ENOENT' ? 'broken symlink (target missing)' : `${err && err.code ? err.code + ': ' : ''}${err && err.message ? err.message : err}`;
+      return { path: p, ref: null, error: `cannot read pin file ${p}: ${why}` };
     }
     const ref = String(raw).split(/\r?\n/)[0].trim();
     return { path: p, ref };
@@ -123,7 +134,12 @@ function checkProjectGuard({ targetRef, pin, allowlist, allowlistSources } = {})
     errors.push(`target project ref ${JSON.stringify(targetRef)} is not a valid 20-character Supabase project ref`);
     return { ok: false, targetRef, errors };
   }
-  if (pin) {
+  if (pin && pin.error) {
+    errors.push(
+      `${pin.error}. A project pin exists but could not be read, so the target cannot be checked against it. ` +
+      `Fix its permissions/symlink (it must contain the expected 20-character project ref), or remove it if it is stale.`
+    );
+  } else if (pin) {
     if (pin.ref !== targetRef) {
       errors.push(
         `project pin mismatch: about to modify project "${targetRef}" but the pin file ` +
@@ -284,13 +300,37 @@ function partitionVerified(listing, wanted) {
 // ── Orphan cron detection ──────────────────────────────────────────────────
 
 const FUNCTION_URL_RE = /https?:\/\/([a-z0-9]+)\.supabase\.(?:co|in)\/functions\/v1\/([A-Za-z0-9_-]+)/;
+const FUNCTION_PATH_RE_G = /\/functions\/v1\/([A-Za-z0-9_-]+)/g;
+const LITERAL_HOST_BEFORE_RE = /https?:\/\/([a-z0-9]+)\.supabase\.(?:co|in)$/;
 
+// Every Edge Function target in a cron command (Codex r1 #6). A command may
+// POST to several functions, and the URL may be templated, e.g.
+//   url := current_setting('app.settings.supabase_url') || '/functions/v1/doctrine-scan'
+// Returns [{ slug, ref, templated }]: ref is the literal project ref when the
+// host is spelled out, null when the host is built at runtime (templated).
+function parseCronFunctionTargets(command) {
+  if (!command || typeof command !== 'string') return [];
+  if (!/net\.http_post/i.test(command)) return [];
+  const out = [];
+  const seen = new Set();
+  FUNCTION_PATH_RE_G.lastIndex = 0;
+  let m;
+  while ((m = FUNCTION_PATH_RE_G.exec(command)) !== null) {
+    const before = command.slice(0, m.index);
+    const host = before.match(LITERAL_HOST_BEFORE_RE);
+    const ref = host ? host[1] : null;
+    const key = `${ref || '?'}/${m[1]}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ slug: m[1], ref, templated: !host });
+  }
+  return out;
+}
+
+// Back-compat: first literal target only.
 function parseCronFunctionTarget(command) {
-  if (!command || typeof command !== 'string') return null;
-  if (!/net\.http_post/i.test(command)) return null;
-  const m = command.match(FUNCTION_URL_RE);
-  if (!m) return null;
-  return { ref: m[1], slug: m[2] };
+  const t = parseCronFunctionTargets(command).find((x) => x.ref);
+  return t ? { ref: t.ref, slug: t.slug } : null;
 }
 
 // Inputs:
@@ -299,10 +339,11 @@ function parseCronFunctionTarget(command) {
 //   listing      — result of listDeployedFunctions (or injected)
 // Returns {
 //   ok,            // false when cron.job itself could not be read
-//   crons: [{ jobname, jobid, active, ref, slug }],
+//   crons: [{ jobname, jobid, active, ref, slug, templated }],  // one per target
 //   orphans: [{ jobname, slug, reason }],
-//   unverified: [{ jobname, slug }],   // function list unavailable
-//   gateway404s: number|null,          // net._http_response "function not found" 404s, last 24h
+//   unverified: [{ jobname, slug, reason }],  // could not be verified — never "healthy"
+//   gateway404s: number|null,  // project-wide "function not found" 404s, 24h; null = unavailable
+//   gateway404Error,           // why gateway404s is null
 //   error
 // }
 // cron.job_run_details is deliberately NOT consulted: pg_net requests are
@@ -312,23 +353,37 @@ async function findOrphanCrons({ pgClient, projectRef, listing }) {
   try {
     const r = await pgClient.query(
       "select jobid, jobname, active, command from cron.job " +
-      "where command ilike '%/functions/v1/%' order by jobname"
+      "where command ilike '%/functions/v1/%' or command ilike '%net.http_post%' order by jobname"
     );
     rows = (r && r.rows) || [];
   } catch (err) {
     return { ok: false, crons: [], orphans: [], unverified: [], gateway404s: null, error: `cron.job unreadable: ${err.message}` };
   }
   const crons = [];
-  for (const row of rows) {
-    const t = parseCronFunctionTarget(row.command);
-    if (!t) continue;
-    crons.push({ jobname: row.jobname, jobid: row.jobid, active: row.active, ref: t.ref, slug: t.slug });
-  }
   const orphans = [];
   const unverified = [];
+  for (const row of rows) {
+    const command = String(row.command || '');
+    const targets = parseCronFunctionTargets(command);
+    if (targets.length === 0) {
+      // Calls pg_net (or mentions /functions/v1/) but no parseable function
+      // path — e.g. the whole URL comes from a setting. Surface, never drop.
+      if (/\/functions\/v1\//i.test(command) || /supabase\.(co|in)|functions/i.test(command)) {
+        unverified.push({
+          jobname: row.jobname,
+          slug: null,
+          reason: 'calls net.http_post but the Edge Function URL could not be parsed (built at runtime?) — verify by hand'
+        });
+      }
+      continue;
+    }
+    for (const t of targets) {
+      crons.push({ jobname: row.jobname, jobid: row.jobid, active: row.active, ref: t.ref, slug: t.slug, templated: t.templated });
+    }
+  }
   const deployed = listing && listing.ok ? new Set(listing.slugs) : null;
   for (const c of crons) {
-    if (projectRef && c.ref !== projectRef) {
+    if (c.ref && projectRef && c.ref !== projectRef) {
       orphans.push({
         jobname: c.jobname,
         slug: c.slug,
@@ -337,7 +392,11 @@ async function findOrphanCrons({ pgClient, projectRef, listing }) {
       continue;
     }
     if (!deployed) {
-      unverified.push({ jobname: c.jobname, slug: c.slug });
+      unverified.push({
+        jobname: c.jobname,
+        slug: c.slug,
+        reason: `deployed-function list unavailable (${(listing && listing.error) || 'unknown'})`
+      });
       continue;
     }
     if (!deployed.has(c.slug)) {
@@ -346,13 +405,29 @@ async function findOrphanCrons({ pgClient, projectRef, listing }) {
         slug: c.slug,
         reason: `function "${c.slug}" is not deployed — every run gets HTTP 404 (cron still reports "succeeded")`
       });
+      continue;
+    }
+    if (c.templated) {
+      unverified.push({
+        jobname: c.jobname,
+        slug: c.slug,
+        reason: `"${c.slug}" is deployed here, but the URL host is built at runtime so the target project cannot be confirmed`
+      });
+    } else if (!projectRef) {
+      unverified.push({
+        jobname: c.jobname,
+        slug: c.slug,
+        reason: 'this database\'s project ref is unknown, so the target project cannot be confirmed'
+      });
     }
   }
 
-  // Secondary signal that works without an access token. net._http_response
-  // does not record the request URL, so this is a project-level count of the
-  // gateway's "function not found" 404 body, not a per-cron attribution.
+  // Independent signal (Codex r1 #5): reported regardless of listing success.
+  // net._http_response does not record the request URL, so this is a
+  // project-wide, UNATTRIBUTED count of the gateway's "function not found"
+  // body, not a per-cron attribution.
   let gateway404s = null;
+  let gateway404Error = null;
   try {
     const r = await pgClient.query(
       "select count(*)::int as n from net._http_response " +
@@ -360,15 +435,21 @@ async function findOrphanCrons({ pgClient, projectRef, listing }) {
       "and content ilike '%function was not found%'"
     );
     gateway404s = (r && r.rows && r.rows[0] && Number(r.rows[0].n)) || 0;
-  } catch (_err) {
+  } catch (err) {
     gateway404s = null; // pg_net absent or no privilege — signal unavailable
+    gateway404Error = err && err.message ? err.message : String(err);
   }
 
-  return { ok: true, crons, orphans, unverified, gateway404s };
+  return { ok: true, crons, orphans, unverified, gateway404s, gateway404Error };
 }
 
 // ── Cleanup SQL ─────────────────────────────────────────────────────────────
 
+// Codex r1 #1: a Vault secret is deleted only when NO surviving cron.job
+// command still references it (a renamed/custom cron, a hand-scheduled
+// rumen-reinforce, ...). The check runs in the same statement, inside the
+// cleanup transaction, after the unschedule — so it sees exactly the crons
+// that will survive. Repeating cleanup is a no-op.
 function buildCleanupSql({ includeVault = false } = {}) {
   const names = RUMEN_CRON_JOBS.map((j) => `'${j.jobname}'`).join(', ');
   const statements = [
@@ -376,11 +457,18 @@ function buildCleanupSql({ includeVault = false } = {}) {
   ];
   if (includeVault) {
     statements.push(
-      `delete from vault.secrets where name in (${RUMEN_VAULT_SECRETS.map((n) => `'${n}'`).join(', ')});`
+      `delete from vault.secrets s where s.name in (${RUMEN_VAULT_SECRETS.map((n) => `'${n}'`).join(', ')}) ` +
+      'and not exists (select 1 from cron.job j where strpos(j.command, s.name) > 0);'
     );
   }
   return statements;
 }
+
+// Which rumen Vault secrets are still referenced by surviving crons (run
+// inside the cleanup transaction, after buildCleanupSql's statements).
+const RETAINED_SECRETS_SQL =
+  'select s.name, array_agg(j.jobname order by j.jobname) as jobs from vault.secrets s ' +
+  'join cron.job j on strpos(j.command, s.name) > 0 where s.name = any($1::text[]) group by s.name order by s.name';
 
 module.exports = {
   PIN_FILENAME,
@@ -397,6 +485,8 @@ module.exports = {
   listDeployedFunctions,
   partitionVerified,
   parseCronFunctionTarget,
+  parseCronFunctionTargets,
   findOrphanCrons,
-  buildCleanupSql
+  buildCleanupSql,
+  RETAINED_SECRETS_SQL
 };
