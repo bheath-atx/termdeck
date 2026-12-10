@@ -80,13 +80,13 @@ test('vaultSqlEditorUrl: builds Supabase SQL-Editor deeplink with vault.create_s
   assert.match(url, /^https:\/\/supabase\.com\/dashboard\/project\/abc123\/sql\/new\?content=/);
   // Decode the content parameter and confirm the SQL.
   const content = decodeURIComponent(url.split('content=')[1]);
-  assert.equal(content, "select vault.create_secret('eyJhbGciOiJI', 'rumen_service_role_key');");
+  assert.equal(content, "select vault.create_secret('eyJhbGciOiJI', 'rumen_service_role_key', 'termdeck-rumen-installer:v1');");
 });
 
 test("vaultSqlEditorUrl: escapes single quotes in value and name (Postgres '' literal)", () => {
   const url = vaultSqlEditorUrl('xyz', "weird'name", "value-with-'-quote");
   const content = decodeURIComponent(url.split('content=')[1]);
-  assert.equal(content, "select vault.create_secret('value-with-''-quote', 'weird''name');");
+  assert.equal(content, "select vault.create_secret('value-with-''-quote', 'weird''name', 'termdeck-rumen-installer:v1');");
 });
 
 test('vaultSqlEditorUrl: throws on missing projectRef', () => {
@@ -97,7 +97,7 @@ test('vaultSqlEditorUrl: throws on missing projectRef', () => {
 test('vaultSqlEditorUrl: handles null/undefined value or name as empty string', () => {
   const url = vaultSqlEditorUrl('abc', null, undefined);
   const content = decodeURIComponent(url.split('content=')[1]);
-  assert.equal(content, "select vault.create_secret('', '');");
+  assert.equal(content, "select vault.create_secret('', '', 'termdeck-rumen-installer:v1');");
 });
 
 // ── 2. ensureVaultSecrets — all already present ─────────────────────────────

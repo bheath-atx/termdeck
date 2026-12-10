@@ -14,5 +14,6 @@ module.exports = {
   pgRunner: require('./pg-runner'),
   migrationRunner: require('./migration-runner'),
   preconditions: require('./preconditions'),
-  auditUpgrade: require('./audit-upgrade')
+  auditUpgrade: require('./audit-upgrade'),
+  rumenGuard: require('./rumen-guard')
 };

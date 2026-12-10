@@ -267,7 +267,8 @@ function parseArgv(argv) {
 //
 // Returns `{ skipped, sections, passed, total, hasGaps, error? }` where
 // `sections` is an ordered list of `{ name, checks: [{ label, status, hint? }] }`.
-// `status` is one of 'pass' | 'fail'. A `skipped: true` result short-circuits
+// `status` is one of 'pass' | 'fail' | 'warn' (warn = could not verify;
+// counted as not passed). A `skipped: true` result short-circuits
 // rendering with an informational note.
 
 const SCHEMA_QUERIES = {
@@ -374,6 +375,7 @@ async function _runSchemaCheck(opts = {}) {
     { name: 'Transcript backup',      checks: [] },
     { name: 'Rumen schema',           checks: [] },
     { name: 'Postgres extensions',    checks: [] },
+    { name: 'Edge Function crons',    checks: [] },
   ];
 
   try {
@@ -499,6 +501,67 @@ async function _runSchemaCheck(opts = {}) {
       status: (await checkPgVector(client)) ? 'pass' : 'fail',
       hint: dashboardHint,
     });
+
+    // supabase-cron-fixes 2026-12-08 (INSTALLER-PITFALLS ledger #22) —
+    // orphan crons: a cron.job that net.http_post's to /functions/v1/<slug>
+    // where <slug> is not deployed. cron.job_run_details is NOT consulted
+    // (pg_net is async — a 404ing cron still reports "succeeded").
+    const cronSection = sections[5].checks;
+    try {
+      const rumenGuard = require(path.join(SETUP_DIR, 'rumen-guard'));
+      const m = String(secrets.SUPABASE_URL || '').match(/^https?:\/\/([a-z0-9]{20})\.supabase\.(co|in)/);
+      const projectRef = rumenGuard.projectRefFromDatabaseUrl(secrets.DATABASE_URL) || (m && m[1]) || null;
+      const listing = optsObj._functionListing || (projectRef
+        ? await rumenGuard.listDeployedFunctions({ projectRef, allowCli: false })
+        : { ok: false, slugs: [], error: 'project ref unknown' });
+      const r = await rumenGuard.findOrphanCrons({ pgClient: client, projectRef, listing });
+      if (!r.ok) {
+        if (!/does not exist/i.test(r.error || '')) {
+          cronSection.push({ label: 'cron.job readable', status: 'fail', hint: r.error });
+        }
+      } else {
+        // Codex r1 #5: 'pass' only for a target positively verified in the
+        // deployed list; unverified targets are 'warn' (unknown). Gateway
+        // 404s are their own, project-wide (unattributed) row.
+        for (const c of r.crons) {
+          const orphan = r.orphans.find((o) => o.jobname === c.jobname && o.slug === c.slug);
+          const unverified = r.unverified.find((u) => u.jobname === c.jobname && u.slug === c.slug);
+          if (orphan) {
+            cronSection.push({
+              label: `cron ${c.jobname} -> ${c.slug}`,
+              status: 'fail',
+              hint: `${orphan.reason}. Deploy: termdeck init --rumen --only-functions ${c.slug} --project-ref ${projectRef}  |  or remove: termdeck init --rumen --cleanup --project-ref ${projectRef}`,
+            });
+          } else if (unverified) {
+            cronSection.push({
+              label: `cron ${c.jobname} -> ${c.slug}`,
+              status: 'warn',
+              hint: `UNKNOWN — ${unverified.reason || 'could not verify'}; export SUPABASE_ACCESS_TOKEN and re-run doctor`,
+            });
+          } else {
+            cronSection.push({ label: `cron ${c.jobname} -> ${c.slug}`, status: 'pass', hint: '' });
+          }
+        }
+        for (const u of r.unverified.filter((x) => !x.slug)) {
+          cronSection.push({ label: `cron ${u.jobname} -> (unparsed URL)`, status: 'warn', hint: `UNKNOWN — ${u.reason}` });
+        }
+        if (typeof r.gateway404s === 'number' && r.gateway404s > 0) {
+          cronSection.push({
+            label: 'gateway "function not found" 404s (24h, project-wide)',
+            status: 'fail',
+            hint: `${r.gateway404s} in net._http_response — not attributed to a cron (pg_net stores no URL); something on this project is calling an undeployed Edge Function`,
+          });
+        } else if (r.gateway404s === null && (r.crons.length > 0 || r.unverified.length > 0)) {
+          cronSection.push({
+            label: 'gateway 404 evidence (net._http_response)',
+            status: 'warn',
+            hint: `UNKNOWN — unreadable${r.gateway404Error ? `: ${r.gateway404Error}` : ''}`,
+          });
+        }
+      }
+    } catch (err) {
+      cronSection.push({ label: 'orphan-cron probe', status: 'fail', hint: err && err.message ? err.message : String(err) });
+    }
   } finally {
     if (ownsClient) {
       try { await client.end(); } catch (_e) { /* ignore */ }
@@ -546,6 +609,11 @@ function renderSchemaResult(result, c) {
     for (const check of section.checks) {
       if (check.status === 'pass') {
         out.push(`    ${c.green('✓')} ${check.label}`);
+      } else if (check.status === 'warn') {
+        out.push(`    ${c.yellow('?')} ${check.label}`);
+        if (check.hint) {
+          out.push(`        ${c.dim(check.hint)}`);
+        }
       } else {
         out.push(`    ${c.yellow('✗')} ${check.label}`);
         if (check.hint) {
