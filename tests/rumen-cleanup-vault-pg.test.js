@@ -35,15 +35,17 @@ async function quiet(fn) {
 const SCHEMA = `
 create extension if not exists pgcrypto;
 create schema vault;
-create table vault.secrets (id uuid primary key default gen_random_uuid(), name text unique, secret text);
+create table vault.secrets (id uuid primary key default gen_random_uuid(), name text unique, description text not null default '', secret text);
 create view vault.decrypted_secrets as select id, name, secret as decrypted_secret from vault.secrets;
 create schema cron;
 create table cron.job (jobid serial primary key, jobname text unique, command text);
 create function cron.unschedule(job_name text) returns boolean language sql as
   $$ with d as (delete from cron.job where jobname = job_name returning 1) select exists(select 1 from d) $$;
-insert into vault.secrets (name, secret) values
-  ('rumen_service_role_key', 's1'), ('graph_inference_service_role_key', 's2'), ('other_key', 's3');
+insert into vault.secrets (name, secret, description) values
+  ('rumen_service_role_key', 's1', '${guard.RUMEN_VAULT_OWNER_MARK}'), ('graph_inference_service_role_key', 's2', '${guard.RUMEN_VAULT_OWNER_MARK}'),
+  ('other_key', 's3', '');
 `;
+// The two rumen secrets above carry the installer's ownership mark, as the installer now writes it.
 
 const byName = (slug, secret) =>
   `select net.http_post(url := 'https://${REF}.supabase.co/functions/v1/${slug}', headers := jsonb_build_object('Authorization', 'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = '${secret}')))`;
@@ -70,12 +72,19 @@ async function withDb(fn) {
   }
 }
 
-async function cleanup(client) {
+// The operator types the project ref, then types back every secret name offered (confirm: false presses Enter).
+async function cleanup(client, { confirm = true, asked = [] } = {}) {
   const flags = initRumen._parseFlags(['--cleanup', '--apply', '--include-vault', '--project-ref', REF]);
   return quiet(() => initRumen._runCleanup(flags, {
     guardTarget: () => ({ ok: true, targetRef: REF, errors: [] }),
     secrets: { DATABASE_URL: FAKE_DB_URL },
-    ask: async () => REF,
+    ask: async (prompt) => {
+      if (/Type the project ref/.test(prompt)) return REF;
+      const m = /Type the secret name \(([^)]+)\)/.exec(prompt);
+      if (!m) throw new Error(`unexpected prompt: ${prompt}`);
+      asked.push(m[1]);
+      return confirm ? m[1] : '';
+    },
     pgConnect: async () => ({ query: (...a) => client.query(...a), end: async () => {} })
   }));
 }
@@ -145,12 +154,72 @@ test('real PG: no surviving consumer → both rumen secrets deleted; resolved no
   });
 });
 
-test('real PG: the statements are exactly buildCleanupSql({includeVault:true})', { skip }, async () => {
+test('real PG: the cron statement, the scan and the guarded delete are valid SQL', { skip }, async () => {
   const st = guard.buildCleanupSql({ includeVault: true });
-  assert.equal(st.length, 2);
+  assert.equal(st.length, 1, 'Vault is never part of the cron statements');
   await withDb(async (c) => {
     for (const s of st) await c.query(s); // valid SQL on a real server
-    await c.query(guard.RETAINED_SECRETS_SQL);
+    const found = await c.query(guard.VAULT_CANDIDATES_SQL);
+    assert.deepEqual(found.rows.map((r) => [r.name, r.owned, r.consumers]), [
+      ['graph_inference_service_role_key', true, []], ['rumen_service_role_key', true, []]
+    ]);
+  });
+});
+
+// ── Codex r4 #1: ownership evidence and the operator, not inference ─────────
+
+test('r4 real PG: a pre-existing secret of the same name with no visible database reference is kept', { skip }, async () => {
+  await withDb(async (c) => {
+    // As an older installer, a person or another tool would have left it: no ownership mark.
+    await c.query("update vault.secrets set description = '' where name = 'rumen_service_role_key'");
+    await c.query("update vault.secrets set description = 'my own note' where name = 'graph_inference_service_role_key'");
+    await c.query('insert into cron.job (jobname, command) values ($1,$2)', ['rumen-tick', byName('rumen-tick', 'rumen_service_role_key')]);
+    const asked = [];
+    const r = await cleanup(c, { asked });
+    assert.equal(r.value, 0, r.out);
+    assert.deepEqual(await jobNames(c), []);
+    assert.deepEqual(await secretNames(c), ['graph_inference_service_role_key', 'other_key', 'rumen_service_role_key']);
+    assert.deepEqual(asked, [], 'never offered for deletion');
+    assert.match(r.out, /kept Vault secret rumen_service_role_key: this installer did not create it/);
+    assert.match(r.out, /does not show that nothing uses it/);
+  });
+});
+
+test('r4 real PG: the guarded delete refuses an unmarked row, a row with a consumer and a wrong id; it deletes a marked, unused row', { skip }, async () => {
+  await withDb(async (c) => {
+    const idOf = async (n) => (await c.query('select id from vault.secrets where name = $1', [n])).rows[0].id;
+    const rumen = await idOf('rumen_service_role_key');
+    const graph = await idOf('graph_inference_service_role_key');
+    const other = await idOf('other_key');
+    const del = (id, name) => c.query(guard.VAULT_DELETE_OWNED_SQL, [id, name]).then((r) => r.rows.length);
+    // not a rumen secret at all
+    assert.equal(await del(other, 'other_key'), 0);
+    // right name, another row's id
+    assert.equal(await del(graph, 'rumen_service_role_key'), 0);
+    // marked, but a surviving cron still reads it
+    await c.query('insert into cron.job (jobname, command) values ($1,$2)', ['custom', byName('rumen-reinforce', 'rumen_service_role_key')]);
+    assert.equal(await del(rumen, 'rumen_service_role_key'), 0);
+    // unmarked
+    await c.query("update vault.secrets set description = '' where id = $1", [graph]);
+    assert.equal(await del(graph, 'graph_inference_service_role_key'), 0);
+    assert.deepEqual(await secretNames(c), ['graph_inference_service_role_key', 'other_key', 'rumen_service_role_key']);
+    // marked and unused: goes
+    await c.query('update vault.secrets set description = $2 where id = $1', [graph, guard.RUMEN_VAULT_OWNER_MARK]);
+    assert.equal(await del(graph, 'graph_inference_service_role_key'), 1);
+    assert.deepEqual(await secretNames(c), ['other_key', 'rumen_service_role_key']);
+  });
+});
+
+test('r4 real PG: the operator presses Enter and installer-created secrets stay; the scan left nothing changed', { skip }, async () => {
+  await withDb(async (c) => {
+    await c.query('insert into cron.job (jobname, command) values ($1,$2)', ['rumen-tick', byName('rumen-tick', 'rumen_service_role_key')]);
+    const asked = [];
+    const r = await cleanup(c, { confirm: false, asked });
+    assert.equal(r.value, 0, r.out);
+    assert.deepEqual(asked, ['graph_inference_service_role_key', 'rumen_service_role_key']);
+    assert.deepEqual(await secretNames(c), ['graph_inference_service_role_key', 'other_key', 'rumen_service_role_key']);
+    assert.deepEqual(await jobNames(c), [], 'the crons are still removed');
+    assert.match(r.out, /you chose to keep it/);
   });
 });
 

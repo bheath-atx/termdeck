@@ -501,10 +501,19 @@ test('buildCleanupSql: every bundled rumen job name; vault only on request', () 
   for (const j of ['rumen-tick', 'graph-inference-tick', 'doctrine-scan', 'rumen-inbox-promote', 'inbox-promote', 'rumen-extract-sweep']) {
     assert.ok(base[0].includes(`'${j}'`), j);
   }
-  const withVault = guard.buildCleanupSql({ includeVault: true });
-  assert.equal(withVault.length, 2);
-  assert.match(withVault[1], /rumen_service_role_key/);
-  assert.match(withVault[1], /graph_inference_service_role_key/);
+  // Vault is never part of the cron statements, whatever is asked for: a secret is deleted
+  // only by VAULT_DELETE_OWNED_SQL, one confirmed row at a time.
+  assert.deepEqual(guard.buildCleanupSql({ includeVault: true }), base);
+  assert.ok(!/vault/i.test(base[0]));
+  for (const sql of [guard.VAULT_CANDIDATES_SQL, guard.VAULT_DELETE_OWNED_SQL]) {
+    assert.match(sql, /rumen_service_role_key/);
+    assert.match(sql, /graph_inference_service_role_key/);
+    assert.ok(sql.includes(`'${guard.RUMEN_VAULT_OWNER_MARK}'`), 'ownership mark');
+  }
+  assert.ok(!/delete/i.test(guard.VAULT_CANDIDATES_SQL), 'the scan is read only');
+  assert.match(guard.VAULT_DELETE_OWNED_SQL, /s\.id = \$1::uuid and s\.name = \$2/);
+  assert.match(guard.VAULT_DELETE_OWNED_SQL, /s\.id in \(select id from cand where owned\)/);
+  assert.match(guard.VAULT_DELETE_OWNED_SQL, /s\.name not in \(select name from consumers\)/);
 });
 
 test('every RUMEN_CRON_JOBS entry matches a cron.schedule/unschedule name in the bundled migrations', () => {
@@ -527,7 +536,10 @@ test('--cleanup: default is dry-run — prints exact SQL, never connects', async
   }));
   assert.equal(value, 0);
   assert.equal(connected, 0);
-  for (const st of guard.buildCleanupSql({ includeVault: true })) assert.ok(out.includes(st));
+  for (const st of guard.buildCleanupSql()) assert.ok(out.includes(st));
+  assert.ok(out.includes(guard.VAULT_CANDIDATES_SQL), 'the scan is printed');
+  assert.ok(out.includes(guard.VAULT_DELETE_OWNED_SQL), 'the delete is printed');
+  assert.match(out, /The scan is advisory/);
   assert.match(out, /Dry run/);
 });
 
@@ -612,30 +624,39 @@ test('init-rumen source: full flow guards (project + DB identity) before writes,
 
 // Tiny in-memory cron.job + vault.secrets model that interprets exactly the
 // statements runCleanup sends, so the shared-key case is behavioural.
+// secrets: names (created by this installer) or { name, owned: false } for a
+// secret of that name that something else created.
 function cleanupDb({ jobs, secrets }) {
-  const state = { jobs: jobs.map((j) => ({ ...j })), secrets: [...secrets], log: [] };
+  const row = (x, i) => (typeof x === 'string' ? { name: x, owned: true } : { owned: true, ...x });
+  const state = {
+    jobs: jobs.map((j) => ({ ...j })),
+    secrets: secrets.map((x, i) => ({ id: `00000000-0000-4000-8000-00000000000${i}`, ...row(x, i) })),
+    log: [], asked: [], saved: null
+  };
   const names = guard.RUMEN_CRON_JOBS.map((j) => j.jobname);
+  const consumersOf = (n) => state.jobs.filter((j) => j.command.includes(n)).map((j) => `cron ${j.jobname} (by name or id)`).sort();
+  state.names = () => state.secrets.map((x) => x.name).sort();
   state.client = {
     async query(sql, params) {
       state.log.push(sql);
-      if (sql === 'begin' || sql === 'commit' || sql === 'rollback') return { rows: [] };
+      if (sql === 'begin') { state.saved = { jobs: state.jobs.map((j) => ({ ...j })), secrets: state.secrets.map((x) => ({ ...x })) }; return { rows: [] }; }
+      if (sql === 'commit') { state.saved = null; return { rows: [] }; }
+      if (sql === 'rollback') { if (state.saved) { state.jobs = state.saved.jobs; state.secrets = state.saved.secrets; state.saved = null; } return { rows: [] }; }
       if (sql.startsWith('select cron.unschedule')) {
         state.jobs = state.jobs.filter((j) => !names.includes(j.jobname));
         return { rows: [] };
       }
-      if (sql.startsWith('with cand as') && sql.includes('delete from vault.secrets')) {
-        state.secrets = state.secrets.filter((n) =>
-          !guard.RUMEN_VAULT_SECRETS.includes(n) || state.jobs.some((j) => j.command.includes(n)));
-        return { rows: [] };
+      if (sql === guard.VAULT_CANDIDATES_SQL) {
+        return { rows: state.secrets.filter((x) => guard.RUMEN_VAULT_SECRETS.includes(x.name))
+          .map((x) => ({ id: x.id, name: x.name, owned: x.owned, consumers: consumersOf(x.name) }))
+          .sort((a, b) => (a.name < b.name ? -1 : 1)) };
       }
-      if (sql === guard.RETAINED_SECRETS_SQL) {
-        const rows = [];
-        for (const n of guard.RUMEN_VAULT_SECRETS) {
-          if (!state.secrets.includes(n)) continue;
-          const using = state.jobs.filter((j) => j.command.includes(n)).map((j) => `cron ${j.jobname} (by name or id)`).sort();
-          if (using.length) rows.push({ name: n, jobs: using });
-        }
-        return { rows };
+      if (sql === guard.VAULT_DELETE_OWNED_SQL) {
+        const [id, name] = params;
+        const hit = state.secrets.find((x) => x.id === id && x.name === name && x.owned && consumersOf(x.name).length === 0);
+        if (!hit) return { rows: [] };
+        state.secrets = state.secrets.filter((x) => x !== hit);
+        return { rows: [{ name }] };
       }
       if (/select jobname from cron\.job where jobname = any/.test(sql)) {
         return { rows: state.jobs.filter((j) => params[0].includes(j.jobname)).map((j) => ({ jobname: j.jobname })) };
@@ -650,15 +671,26 @@ function cleanupDb({ jobs, secrets }) {
 const vaultCmd = (slug, secret) =>
   `select net.http_post(url := 'https://${REF_A}.supabase.co/functions/v1/${slug}', headers := jsonb_build_object('Authorization', 'Bearer ' || (select decrypted_secret from vault.decrypted_secrets where name = '${secret}')))`;
 
-async function runCleanupApply(state) {
+// The operator: types the project ref, then answers each "Type the secret name" prompt.
+// confirm: 'all' types every name back; 'none' presses Enter; or a list of names to type back.
+async function runCleanupApply(state, { confirm = 'all', before } = {}) {
   const flags = initRumen._parseFlags(['--cleanup', '--apply', '--include-vault', '--project-ref', REF_A]);
   return quiet(() => initRumen._runCleanup(flags, {
     guardTarget: () => ({ ok: true, targetRef: REF_A, errors: [] }),
     secrets: { DATABASE_URL: dbUrlFor(REF_A) },
-    ask: async () => REF_A,
+    ask: async (prompt) => {
+      state.asked.push(prompt);
+      if (/Type the project ref/.test(prompt)) return REF_A;
+      const m = /Type the secret name \(([^)]+)\)/.exec(prompt);
+      if (!m) throw new Error(`unexpected prompt: ${prompt}`);
+      if (before) before(m[1]);
+      if (confirm === 'all' || (Array.isArray(confirm) && confirm.includes(m[1]))) return m[1];
+      return '';
+    },
     pgConnect: async () => state.client
   }));
 }
+const secretPrompts = (state) => state.asked.filter((q) => /Type the secret name/.test(q));
 
 test('r1#1 --cleanup --include-vault: secret still used by a surviving custom cron is kept + reported; repeat is a no-op', async () => {
   const state = cleanupDb({
@@ -672,20 +704,25 @@ test('r1#1 --cleanup --include-vault: secret still used by a surviving custom cr
   const first = await runCleanupApply(state);
   assert.equal(first.value, 0);
   assert.deepEqual(state.jobs.map((j) => j.jobname), ['my-rumen-reinforce'], 'custom cron survives');
-  assert.deepEqual(state.secrets.sort(), ['rumen_service_role_key', 'unrelated'], 'shared key retained, unused one deleted');
+  assert.deepEqual(state.names(), ['rumen_service_role_key', 'unrelated'], 'shared key retained, unused one deleted');
   assert.match(first.out, /kept Vault secret rumen_service_role_key: still used \(or possibly used\) by cron my-rumen-reinforce/);
-  const iVaultDel = state.log.findIndex((q) => q.includes('delete from vault.secrets'));
+  assert.match(first.out, /deleted Vault secret graph_inference_service_role_key/);
+  assert.equal(secretPrompts(state).length, 1, 'asked only about the secret that could go');
+  // Scan in a rolled-back transaction first; the delete and the unschedule share the committed one.
+  const iScan = state.log.indexOf(guard.VAULT_CANDIDATES_SQL);
+  const iRollback = state.log.indexOf('rollback');
+  const iDelete = state.log.indexOf(guard.VAULT_DELETE_OWNED_SQL);
   const iCommit = state.log.indexOf('commit');
-  const iRetained = state.log.indexOf(guard.RETAINED_SECRETS_SQL);
-  assert.ok(state.log[0] === 'begin' && iVaultDel > 0 && iRetained > iVaultDel && iCommit > iRetained, 'consumer check inside the transaction');
+  assert.ok(state.log[0] === 'begin' && iScan > 0 && iRollback > iScan && iDelete > iRollback && iCommit > iDelete, 'scan, roll back, then delete inside the committed transaction');
+  assert.equal(state.log.filter((q) => q === 'commit').length, 1);
 
   const second = await runCleanupApply(state);
   assert.equal(second.value, 0);
-  assert.deepEqual(state.secrets.sort(), ['rumen_service_role_key', 'unrelated'], 'repeat cleanup changes nothing');
+  assert.deepEqual(state.names(), ['rumen_service_role_key', 'unrelated'], 'repeat cleanup changes nothing');
   assert.match(second.out, /kept Vault secret rumen_service_role_key/);
 });
 
-test('r1#1 --cleanup --include-vault: with no surviving consumer both rumen secrets go', async () => {
+test('r1#1 --cleanup --include-vault: installer-created secrets with no surviving consumer go once each is typed back', async () => {
   const state = cleanupDb({
     jobs: [
       { jobname: 'rumen-tick', command: vaultCmd('rumen-tick', 'rumen_service_role_key') },
@@ -696,9 +733,135 @@ test('r1#1 --cleanup --include-vault: with no surviving consumer both rumen secr
   });
   const r = await runCleanupApply(state);
   assert.equal(r.value, 0);
-  assert.deepEqual(state.secrets, []);
+  assert.deepEqual(state.names(), []);
   assert.deepEqual(state.jobs.map((j) => j.jobname), ['unrelated-job']);
   assert.doesNotMatch(r.out, /kept Vault secret/);
+  assert.equal(secretPrompts(state).length, 2, 'one confirmation per secret');
+});
+
+// ── r4 #1: deleting a credential needs positive ownership evidence and the operator ──
+
+test('r4#1 a pre-existing secret of the same name, with no visible database reference, is kept and never asked about', async () => {
+  // Not created by this installer (no ownership mark). Nothing in cron.job, no function, no view mentions it:
+  // exactly the case the text scan used to read as "unused". An external application may still read it.
+  const state = cleanupDb({
+    jobs: [{ jobname: 'rumen-tick', command: 'select 1' }],
+    secrets: [{ name: 'rumen_service_role_key', owned: false }, { name: 'graph_inference_service_role_key', owned: false }]
+  });
+  const r = await runCleanupApply(state, { confirm: 'all' });
+  assert.equal(r.value, 0);
+  assert.deepEqual(state.names(), ['graph_inference_service_role_key', 'rumen_service_role_key'], 'both credentials still there');
+  assert.equal(secretPrompts(state).length, 0, 'no confirmation is offered for a secret that is not ours');
+  assert.ok(!state.log.includes(guard.VAULT_DELETE_OWNED_SQL), 'no delete statement was sent');
+  assert.match(r.out, /kept Vault secret rumen_service_role_key: this installer did not create it/);
+  assert.match(r.out, /does not show that nothing uses it/);
+  assert.match(r.out, /delete from vault\.secrets where id = '00000000-0000-4000-8000-000000000000';/, 'the manual statement names the exact row');
+  assert.match(r.out, /Vault secrets deleted: none; kept: graph_inference_service_role_key, rumen_service_role_key/);
+  assert.deepEqual(state.jobs, [], 'the crons were still removed');
+});
+
+test('r4#1 a mixed pair: the installer-created one may go, the pre-existing one stays', async () => {
+  const state = cleanupDb({ jobs: [], secrets: ['rumen_service_role_key', { name: 'graph_inference_service_role_key', owned: false }] });
+  const r = await runCleanupApply(state);
+  assert.equal(r.value, 0);
+  assert.deepEqual(state.names(), ['graph_inference_service_role_key']);
+  assert.deepEqual(secretPrompts(state).map((q) => /\(([^)]+)\)/.exec(q)[1]), ['rumen_service_role_key']);
+});
+
+test('r4#1 the operator decides: Enter keeps an installer-created secret; a wrong name keeps it too', async () => {
+  const mk = () => cleanupDb({ jobs: [], secrets: ['rumen_service_role_key', 'graph_inference_service_role_key'] });
+  const none = mk();
+  const r1 = await runCleanupApply(none, { confirm: 'none' });
+  assert.equal(r1.value, 0);
+  assert.deepEqual(none.names(), ['graph_inference_service_role_key', 'rumen_service_role_key']);
+  assert.ok(!none.log.includes(guard.VAULT_DELETE_OWNED_SQL));
+  assert.match(r1.out, /kept Vault secret rumen_service_role_key: you chose to keep it/);
+  const one = mk();
+  await runCleanupApply(one, { confirm: ['graph_inference_service_role_key'] });
+  assert.deepEqual(one.names(), ['rumen_service_role_key'], 'only the one typed back is deleted');
+});
+
+test('r4#1 a consumer that appears after the scan stops the delete, though the operator confirmed', async () => {
+  const state = cleanupDb({ jobs: [], secrets: ['rumen_service_role_key'] });
+  const r = await runCleanupApply(state, {
+    before: () => state.jobs.push({ jobname: 'late-custom-job', command: vaultCmd('rumen-reinforce', 'rumen_service_role_key') })
+  });
+  assert.equal(r.value, 0);
+  assert.deepEqual(state.names(), ['rumen_service_role_key']);
+  assert.ok(state.log.includes(guard.VAULT_DELETE_OWNED_SQL), 'the guarded delete ran and matched nothing');
+  assert.match(r.out, /kept Vault secret rumen_service_role_key: it changed after the scan/);
+});
+
+test('r4#1 the installer marks the Vault secrets it creates', async () => {
+  const src = fs.readFileSync(path.join(repoRoot, 'packages', 'cli', 'src', 'init-rumen.js'), 'utf-8');
+  assert.match(src, /SELECT vault\.create_secret\(\$1, \$2, \$3\)', \[value, name, rumenGuard\.RUMEN_VAULT_OWNER_MARK\]/);
+  for (const f of [['packages', 'cli', 'src', 'mcp-supabase-provision.js'], ['packages', 'server', 'src', 'setup', 'preconditions.js'], ['packages', 'cli', 'src', 'init-rumen.js']]) {
+    const text = fs.readFileSync(path.join(repoRoot, ...f), 'utf-8');
+    const calls = text.split('\n').filter((l) => /vault\.create_secret\('/.test(l) && !/^\s*\/\//.test(l));
+    assert.ok(calls.length > 0, f.join('/'));
+    for (const l of calls) assert.match(l, /RUMEN_VAULT_OWNER_MARK/, `${f.join('/')}: ${l.trim()}`);
+  }
+  assert.equal(guard.RUMEN_VAULT_OWNER_MARK, 'termdeck-rumen-installer:v1');
+});
+
+// ── r4 #2: the Management API listing has a deadline ───────────────────────
+
+test('r4#2 listDeployedFunctions: a Management API that never answers is "could not verify", not a hang', async () => {
+  const never = () => new Promise(() => {});
+  const t0 = Date.now();
+  const r = await guard.listDeployedFunctions({ projectRef: REF_A, accessToken: 't', fetchImpl: never, allowCli: false, timeoutMs: 30 });
+  assert.ok(Date.now() - t0 < 2000, 'returned promptly');
+  assert.equal(r.ok, false);
+  assert.deepEqual(r.slugs, []);
+  assert.match(r.error, /did not answer within 30 ms/);
+  // the request is aborted, for a fetch that honours the signal
+  let aborted = false;
+  const honours = (_url, opts) => new Promise((_res, rej) => {
+    opts.signal.addEventListener('abort', () => { aborted = true; const e = new Error('aborted'); e.name = 'AbortError'; rej(e); });
+  });
+  const r2 = await guard.listDeployedFunctions({ projectRef: REF_A, accessToken: 't', fetchImpl: honours, allowCli: false, timeoutMs: 30 });
+  assert.equal(r2.ok, false);
+  assert.equal(aborted, true);
+  assert.match(r2.error, /did not answer within 30 ms/);
+  // headers arrive, the body never does
+  const stalledBody = async () => ({ ok: true, json: () => new Promise(() => {}) });
+  const r3 = await guard.listDeployedFunctions({ projectRef: REF_A, accessToken: 't', fetchImpl: stalledBody, allowCli: false, timeoutMs: 30 });
+  assert.equal(r3.ok, false);
+  assert.match(r3.error, /did not answer within 30 ms/);
+  // an answer inside the deadline is unaffected
+  const fine = async () => ({ ok: true, json: async () => [{ slug: 'rumen-tick', status: 'ACTIVE' }] });
+  assert.deepEqual(await guard.listDeployedFunctions({ projectRef: REF_A, accessToken: 't', fetchImpl: fine, allowCli: false, timeoutMs: 30 }),
+    { ok: true, slugs: ['rumen-tick'], source: 'management-api' });
+  assert.equal(guard.MANAGEMENT_API_TIMEOUT_MS, 10000);
+});
+
+test('r4#2 a timed-out Management API reaches the CLI fallback', async () => {
+  const never = () => new Promise(() => {});
+  let cli = 0;
+  const r = await guard.listDeployedFunctions({
+    projectRef: REF_A, accessToken: 't', fetchImpl: never, timeoutMs: 30,
+    cliRunner: () => { cli++; return { ok: true, stdout: JSON.stringify([{ slug: 'doctrine-scan', status: 'ACTIVE' }]) }; }
+  });
+  assert.equal(cli, 1);
+  assert.deepEqual(r, { ok: true, slugs: ['doctrine-scan'], source: 'supabase-cli' });
+});
+
+test('r4#2 a timeout still prevents cron creation: verify fails, and --only-functions exits non-zero', async () => {
+  const never = () => new Promise(() => {});
+  const timedOut = () => guard.listDeployedFunctions({ projectRef: REF_A, accessToken: 't', fetchImpl: never, allowCli: false, timeoutMs: 30 });
+  const v = (await quiet(() => initRumen._verifyDeployed(REF_A, ['rumen-tick', 'graph-inference', 'doctrine-scan'], { listImpl: timedOut }))).value;
+  assert.equal(v.ok, false, 'nothing is verified, so nothing may be scheduled');
+  const part = guard.partitionVerified(await timedOut(), ['rumen-tick']);
+  assert.deepEqual(part.verified, []);
+  assert.deepEqual(part.unverifiable, ['rumen-tick']);
+  const flags = initRumen._parseFlags(['--only-functions', 'doctrine-scan', '--project-ref', REF_A, '--yes']);
+  const { value } = await quiet(() => initRumen._runOnlyFunctions(flags, {
+    guardTarget: () => ({ ok: true, targetRef: REF_A, errors: [] }),
+    resolveRumenVersion: () => ({ version: '0.13.0', source: 'test' }),
+    runner: () => ({ ok: true, code: 0 }),
+    listImpl: timedOut
+  }));
+  assert.equal(value, 13);
 });
 
 // ── r1 #2: unverifiable existing cron is RED; caller completion obeys audit ─
@@ -1012,16 +1175,16 @@ test('r1 NIT: help lists prerequisites per mode', () => {
 
 // ═══ Codex r2 fixes (FIX-BRIEF-B1-r2) ═══════════════════════════════════════
 
-test('r2#1 buildCleanupSql: vault delete honours name OR id consumers, wrappers and unresolvable readers', () => {
-  const del = guard.buildCleanupSql({ includeVault: true })[1];
-  assert.match(del, /strpos\(lower\(r\.body\), lower\(c\.id::text\)\)/, 'id references');
-  assert.match(del, /pg_proc/, 'wrapper functions');
-  assert.match(del, /pg_get_viewdef/, 'views');
-  assert.match(del, /unresolved Vault lookup/, 'unresolvable readers retain');
-  assert.match(guard.RETAINED_SECRETS_SQL, /from consumers group by name/);
-  // same CTE drives delete and report
-  const cte = del.slice(0, del.indexOf(' delete from'));
-  assert.ok(guard.RETAINED_SECRETS_SQL.startsWith(cte));
+test('r2#1 vault scan and delete honour name OR id consumers, wrappers and unresolvable readers', () => {
+  for (const sql of [guard.VAULT_CANDIDATES_SQL, guard.VAULT_DELETE_OWNED_SQL]) {
+    assert.match(sql, /strpos\(lower\(r\.body\), lower\(c\.id::text\)\)/, 'id references');
+    assert.match(sql, /pg_proc/, 'wrapper functions');
+    assert.match(sql, /pg_get_viewdef/, 'views');
+    assert.match(sql, /unresolved Vault lookup/, 'unresolvable readers retain');
+  }
+  // same CTE drives the scan and the delete
+  const cte = guard.VAULT_DELETE_OWNED_SQL.slice(0, guard.VAULT_DELETE_OWNED_SQL.indexOf('delete from'));
+  assert.ok(guard.VAULT_CANDIDATES_SQL.startsWith(cte));
 });
 
 // ── r2 #2: unreadable cron state blocks; caller honours ok/errors ──────────

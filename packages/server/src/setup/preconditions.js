@@ -40,6 +40,7 @@
 const { spawnSync } = require('child_process');
 const pgRunner = require('./pg-runner');
 const supabaseUrlHelper = require('./supabase-url');
+const { RUMEN_VAULT_OWNER_MARK } = require('./rumen-guard');
 
 // Build the project-specific Supabase dashboard URL for the Database →
 // Extensions page when SUPABASE_URL is derivable, else null. Sprint 35 T3:
@@ -65,7 +66,8 @@ function vaultSqlEditorUrl(secrets, secretName, secretValue) {
   if (!parsed.ok) return null;
   const value = String(secretValue == null ? '' : secretValue).replace(/'/g, "''");
   const name = String(secretName == null ? '' : secretName).replace(/'/g, "''");
-  const sql = `select vault.create_secret('${value}', '${name}');`;
+  // Third argument: the ownership mark --cleanup looks for (rumen-guard RUMEN_VAULT_OWNER_MARK).
+  const sql = `select vault.create_secret('${value}', '${name}', '${RUMEN_VAULT_OWNER_MARK}');`;
   return `https://supabase.com/dashboard/project/${parsed.projectRef}/sql/new?content=${encodeURIComponent(sql)}`;
 }
 
@@ -237,7 +239,7 @@ async function auditRumenPreconditions({ secrets, env, _pgClient } = {}) {
       const sqlEditorLine = sqlEditorUrl
         ? `  Open: ${sqlEditorUrl}\n  Replace the placeholder with your service_role key from Project Settings → API, then click Run.`
         : '  Open the Supabase SQL Editor and run:\n' +
-          "    select vault.create_secret('<service_role JWT>', 'rumen_service_role_key');";
+          `    select vault.create_secret('<service_role JWT>', 'rumen_service_role_key', '${RUMEN_VAULT_OWNER_MARK}');`;
       gaps.push({
         key: 'rumen_service_role_key',
         message: 'Vault secret "rumen_service_role_key" is missing',

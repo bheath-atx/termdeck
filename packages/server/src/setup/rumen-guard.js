@@ -263,12 +263,18 @@ function projectRefFromDatabaseUrl(url, opts) {
 
 // Returns { ok, slugs: string[], source, error }. Fail-closed: ok=false means
 // "could not verify" — callers must NOT treat that as "deployed".
+// The Management API call has a deadline (default 10s) covering the request
+// AND the body read: a stalled API is "could not verify", never a hang. The
+// health probe and the installer both rely on this returning.
+const MANAGEMENT_API_TIMEOUT_MS = 10000;
+
 async function listDeployedFunctions({
   projectRef,
   accessToken = process.env.SUPABASE_ACCESS_TOKEN,
   fetchImpl,
   cliRunner,
-  allowCli = true
+  allowCli = true,
+  timeoutMs = MANAGEMENT_API_TIMEOUT_MS
 } = {}) {
   if (!isValidProjectRef(projectRef)) {
     return { ok: false, slugs: [], source: null, error: 'valid projectRef required' };
@@ -276,24 +282,45 @@ async function listDeployedFunctions({
   const errors = [];
   const fetchFn = fetchImpl || (typeof globalThis !== 'undefined' ? globalThis.fetch : undefined);
   if (accessToken && typeof fetchFn === 'function') {
+    const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : MANAGEMENT_API_TIMEOUT_MS;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    let timer = null;
+    const TIMED_OUT = Symbol('timed-out');
+    // The race bounds a fetch implementation that ignores the abort signal too.
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        if (controller) controller.abort();
+        resolve(TIMED_OUT);
+      }, limit);
+    });
+    const bounded = (p) => Promise.race([Promise.resolve(p), deadline]);
     try {
-      const res = await fetchFn(`https://api.supabase.com/v1/projects/${projectRef}/functions`, {
-        headers: { Authorization: `Bearer ${accessToken}` }
-      });
-      if (res && res.ok) {
-        const body = await res.json();
-        if (Array.isArray(body)) {
+      const res = await bounded(fetchFn(`https://api.supabase.com/v1/projects/${projectRef}/functions`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        ...(controller ? { signal: controller.signal } : {})
+      }));
+      if (res === TIMED_OUT) {
+        errors.push(`Management API did not answer within ${limit} ms`);
+      } else if (res && res.ok) {
+        const body = await bounded(res.json());
+        if (body === TIMED_OUT) {
+          errors.push(`Management API did not answer within ${limit} ms`);
+        } else if (Array.isArray(body)) {
           const slugs = body
             .filter((f) => f && f.slug && (!f.status || String(f.status).toUpperCase() === 'ACTIVE'))
             .map((f) => f.slug);
           return { ok: true, slugs, source: 'management-api' };
         }
-        errors.push('Management API returned a non-array body');
+        else errors.push('Management API returned a non-array body');
       } else {
         errors.push(`Management API returned HTTP ${res ? res.status : '?'}`);
       }
     } catch (err) {
-      errors.push(`Management API request failed: ${err.message}`);
+      errors.push(err && err.name === 'AbortError'
+        ? `Management API did not answer within ${limit} ms`
+        : `Management API request failed: ${err.message}`);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   } else if (!accessToken) {
     errors.push('SUPABASE_ACCESS_TOKEN not set');
@@ -608,8 +635,9 @@ async function findOrphanCrons({ pgClient, projectRef, listing }) {
 //       cannot resolve (dynamic name, EXECUTE, other syntax, a mixed command)
 //       and EVERY rumen secret is kept. Mentioning some other secret
 //       literally does not make a dynamic lookup resolved.
-// The same CTE drives the DELETE and the retained-secret report. Repeat =
-// no-op. Limit: lookups whose text never contains "vault" (e.g. built by
+// The same CTE drives the read-only scan (VAULT_CANDIDATES_SQL) and the guarded
+// delete (VAULT_DELETE_OWNED_SQL). The scan is ADVISORY: a hit proves a
+// consumer, no hit proves nothing. Repeat = no-op. Limit: lookups whose text never contains "vault" (e.g. built by
 // string concatenation of fragments) cannot be seen by any static check.
 const VAULT_SYSTEM_SCHEMAS = ['pg_catalog', 'information_schema', 'vault', 'pgsodium', 'pgsodium_masks', 'cron', 'net', 'extensions', 'graphql', 'graphql_public', 'realtime', 'supabase_functions', 'storage', 'auth', 'pg_toast'];
 
@@ -622,13 +650,22 @@ function sqlLiteral(str) {
   return `'${String(str).replace(/'/g, "''")}'`;
 }
 
+// Ownership mark. The installer writes this as the secret's description when
+// IT creates a rumen Vault secret (vault.create_secret(value, name, mark)).
+// --cleanup deletes a secret only when the row carries this mark: positive
+// evidence that this installer created that exact row. A secret of the same
+// name without the mark (made by hand, by another tool, or by an installer
+// older than the mark) is never deleted by cleanup, whatever the scan says.
+const RUMEN_VAULT_OWNER_MARK = 'termdeck-rumen-installer:v1';
+
 function vaultRetentionCte() {
   const names = RUMEN_VAULT_SECRETS.map((n) => `'${n}'`).join(', ');
   const sys = VAULT_SYSTEM_SCHEMAS.map((n) => `'${n}'`).join(', ');
   const userObj = (alias, oidCol) =>
     `n.nspname not in (${sys}) and not exists (select 1 from pg_depend d where d.objid = ${alias}.${oidCol} and d.deptype = 'e')`;
   return (
-    'with cand as (select s.id, s.name from vault.secrets s where s.name in (' + names + ')), ' +
+    'with cand as (select s.id, s.name, (s.description is not distinct from ' + sqlLiteral(RUMEN_VAULT_OWNER_MARK) + ') as owned ' +
+      'from vault.secrets s where s.name in (' + names + ')), ' +
     'src as (' +
       "select 'cron ' || j.jobname as who, j.command as body from cron.job j " +
       'union all ' +
@@ -650,29 +687,41 @@ function vaultRetentionCte() {
   );
 }
 
-function buildCleanupSql({ includeVault = false } = {}) {
+// The cron cleanup. Vault secrets are NOT part of these statements: a secret
+// is a credential, and the scan above can only ever show that something uses
+// it, never that nothing does (an external app, a lookup assembled at run
+// time, a reader this scan does not parse). Deleting one therefore needs
+// positive evidence and a person, see VAULT_* below.
+function buildCleanupSql() {
   const names = RUMEN_CRON_JOBS.map((j) => `'${j.jobname}'`).join(', ');
-  const statements = [
-    `select cron.unschedule(jobname) from cron.job where jobname in (${names});`
-  ];
-  if (includeVault) {
-    statements.push(
-      vaultRetentionCte() +
-      'delete from vault.secrets s where s.id in (select id from cand) and s.name not in (select name from consumers);'
-    );
-  }
-  return statements;
+  return [`select cron.unschedule(jobname) from cron.job where jobname in (${names});`];
 }
 
-// Rumen Vault secrets kept by the retention rule, with their consumers.
-const RETAINED_SECRETS_SQL =
+// --include-vault, step 1 (read only): every rumen-named secret, whether this
+// installer owns it, and the consumers the scan can see. ADVISORY: an empty
+// consumer list is not evidence that the secret is unused.
+const VAULT_CANDIDATES_SQL =
   vaultRetentionCte() +
-  'select name, array_agg(distinct consumer order by consumer) as jobs from consumers group by name order by name';
+  'select c.id, c.name, c.owned, ' +
+  "coalesce(array_agg(distinct x.consumer order by x.consumer) filter (where x.consumer is not null), '{}') as consumers " +
+  'from cand c left join consumers x on x.name = c.name group by c.id, c.name, c.owned order by c.name';
+
+// --include-vault, step 2: delete ONE secret by its exact id, only if it still
+// carries the ownership mark and still has no visible consumer. $1 = id,
+// $2 = name. Run once per secret the operator typed back.
+const VAULT_DELETE_OWNED_SQL =
+  vaultRetentionCte() +
+  'delete from vault.secrets s where s.id = $1::uuid and s.name = $2 ' +
+  'and s.id in (select id from cand where owned) and s.name not in (select name from consumers) returning s.name';
 
 module.exports = {
   PIN_FILENAME,
   RUMEN_CRON_JOBS,
   RUMEN_VAULT_SECRETS,
+  RUMEN_VAULT_OWNER_MARK,
+  VAULT_CANDIDATES_SQL,
+  VAULT_DELETE_OWNED_SQL,
+  MANAGEMENT_API_TIMEOUT_MS,
   isValidProjectRef,
   findPinFile,
   readConfigAllowlist,
@@ -691,6 +740,5 @@ module.exports = {
   splitCallArgs,
   findOrphanCrons,
   buildCleanupSql,
-  RETAINED_SECRETS_SQL,
   VAULT_LITERAL_LOOKUP_ARE
 };

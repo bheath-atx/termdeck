@@ -41,6 +41,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { RUMEN_VAULT_OWNER_MARK } = require(path.join(__dirname, '..', '..', 'server', 'src', 'setup', 'rumen-guard.js'));
 
 const SETUP_DIR = path.join(__dirname, '..', '..', 'server', 'src', 'setup');
 
@@ -345,7 +346,8 @@ async function createVaultSecrets({ supabaseMcp, pat, projectRef, serviceRoleKey
     // Escape single quotes via SQL doubling — matches init-rumen#vaultSqlEditorUrl logic.
     const escapedValue = String(value).replace(/'/g, "''");
     const escapedName = String(name).replace(/'/g, "''");
-    const query = `select vault.create_secret('${escapedValue}', '${escapedName}');`;
+    // Third argument: the ownership mark `init --rumen --cleanup` requires before it will delete a secret.
+    const query = `select vault.create_secret('${escapedValue}', '${escapedName}', '${RUMEN_VAULT_OWNER_MARK}');`;
     try {
       await mcpCall({
         supabaseMcp, pat, method: 'execute_sql',

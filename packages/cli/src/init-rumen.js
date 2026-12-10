@@ -39,7 +39,9 @@
 //     more bundled functions (no DB, no secrets, no schedule).
 //   - --cleanup [--apply] [--include-vault] --project-ref <ref>: print (and
 //     with --apply, execute after the ref is typed back) cron.unschedule for
-//     every rumen job, optionally deleting the two rumen Vault secrets.
+//     every rumen job. --include-vault offers to delete a rumen Vault secret
+//     only when this installer created that row (ownership mark), the scan
+//     sees no consumer, and the operator types its name (Codex r4).
 
 const path = require('path');
 const fs = require('fs');
@@ -127,9 +129,11 @@ const HELP = [
   '                              doctrine-scan, rumen-inbox-promote, inbox-promote,',
   '                              rumen-extract-sweep). Dry-run by default: prints the SQL.',
   '  --apply                     With --cleanup: execute the SQL after you type the ref back.',
-  '  --include-vault             With --cleanup: also delete the rumen_service_role_key and',
-  '                              graph_inference_service_role_key Vault secrets, except any',
-  '                              still referenced by a surviving cron job (kept + reported).',
+  '  --include-vault             With --cleanup: also offer to delete the rumen_service_role_key and',
+  '                              graph_inference_service_role_key Vault secrets. One is deleted',
+  '                              only if this installer created that row, nothing visible in the',
+  '                              database still uses it, and you type its name. Anything else is',
+  '                              kept and reported.',
   '',
   'Project guard (always on, --yes does not bypass it):',
   '  The target ref must match .supabase-expected-project-ref (walked up from the',
@@ -761,7 +765,7 @@ function vaultSqlEditorUrl(projectRef, secretName, secretValue) {
   }
   const value = String(secretValue == null ? '' : secretValue).replace(/'/g, "''");
   const name = String(secretName == null ? '' : secretName).replace(/'/g, "''");
-  const sql = `select vault.create_secret('${value}', '${name}');`;
+  const sql = `select vault.create_secret('${value}', '${name}', '${rumenGuard.RUMEN_VAULT_OWNER_MARK}');`;
   return `https://supabase.com/dashboard/project/${projectRef}/sql/new?content=${encodeURIComponent(sql)}`;
 }
 
@@ -846,7 +850,9 @@ async function ensureVaultSecrets({ projectRef, secrets, dryRun, _pgClient }) {
   const deeplinks = [];
   for (const { name, value } of missing) {
     try {
-      await client.query('SELECT vault.create_secret($1, $2)', [value, name]);
+      // The description marks the row as created by this installer (see rumen-guard RUMEN_VAULT_OWNER_MARK):
+      // --cleanup deletes only rows that carry it.
+      await client.query('SELECT vault.create_secret($1, $2, $3)', [value, name, rumenGuard.RUMEN_VAULT_OWNER_MARK]);
       created.push(name);
     } catch (err) {
       deeplinks.push({
@@ -1301,17 +1307,33 @@ async function runCleanup(flags, deps = {}) {
     return 12;
   }
 
-  const statements = rumenGuard.buildCleanupSql({ includeVault: flags.includeVault });
+  const statements = rumenGuard.buildCleanupSql();
   process.stdout.write(`\nCleanup SQL for project ${projectRef} (exact statements):\n\n`);
   for (const st of statements) process.stdout.write(`  ${st}\n`);
   process.stdout.write('\n');
+  if (flags.includeVault) {
+    process.stdout.write(
+      'Vault secrets (--include-vault). A secret is deleted only when ALL of these hold:\n' +
+      `  1. this installer created that exact row (its description is '${rumenGuard.RUMEN_VAULT_OWNER_MARK}');\n` +
+      '  2. the scan below sees nothing in this database that still uses it;\n' +
+      '  3. you type that secret\'s name when asked.\n' +
+      'The scan is advisory. It can show that something uses a secret. It cannot show that nothing does\n' +
+      '(another application, or a lookup built at run time, is invisible to it). A secret with the same\n' +
+      'name that this installer did not create is always kept.\n\n' +
+      'Read-only scan, run after the crons are unscheduled:\n\n' +
+      `  ${rumenGuard.VAULT_CANDIDATES_SQL}\n\n` +
+      'Delete, once per secret you confirm ($1 = its id, $2 = its name):\n\n' +
+      `  ${rumenGuard.VAULT_DELETE_OWNED_SQL}\n\n`
+    );
+  }
 
   if (!flags.apply || flags.dryRun) {
     process.stdout.write('Dry run (default) — nothing executed. Re-run with --apply to execute.\n');
     return 0;
   }
 
-  const typed = await (deps.ask || prompts.ask)(`Type the project ref (${projectRef}) to execute the SQL above: `);
+  const ask = deps.ask || prompts.ask;
+  const typed = await ask(`Type the project ref (${projectRef}) to execute the SQL above: `);
   if (String(typed || '').trim() !== projectRef) {
     process.stdout.write('Ref did not match — cancelled, nothing executed.\n');
     return 0;
@@ -1324,21 +1346,58 @@ async function runCleanup(flags, deps = {}) {
     process.stderr.write(`\n[init --rumen --cleanup] connect failed: ${err.message}\n`);
     return 2;
   }
+  let inTransaction = false;
+  const rollback = async () => {
+    if (!inTransaction) return;
+    inTransaction = false;
+    try { await client.query('rollback'); } catch (rbErr) { process.stderr.write(`[init --rumen --cleanup] rollback failed: ${rbErr.message}\n`); }
+  };
   try {
-    await client.query('begin');
-    for (const st of statements) await client.query(st);
-    let retained = [];
+    // Vault, step 1: look, change nothing. The crons are unscheduled inside a
+    // transaction that is rolled back, so the scan sees the database as it will
+    // be after cleanup (the rumen crons themselves read these secrets).
+    const kept = [];   // { name, why }
+    const confirmed = []; // { id, name } the operator typed back
     if (flags.includeVault) {
-      const kept = await client.query(rumenGuard.RETAINED_SECRETS_SQL);
-      retained = ((kept && kept.rows) || []).map((r) => ({ name: r.name, jobs: Array.isArray(r.jobs) ? r.jobs : [] }));
+      await client.query('begin'); inTransaction = true;
+      for (const st of statements) await client.query(st);
+      const found = await client.query(rumenGuard.VAULT_CANDIDATES_SQL);
+      await rollback();
+      for (const row of (found && found.rows) || []) {
+        const consumers = Array.isArray(row.consumers) ? row.consumers : [];
+        if (consumers.length > 0) {
+          kept.push({ name: row.name, why: `still used (or possibly used) by ${consumers.join(', ')}. Remove those consumers first if the secret should go.` });
+        } else if (row.owned !== true) {
+          kept.push({
+            name: row.name,
+            why: 'this installer did not create it (no ownership mark), so it is not ours to delete. ' +
+              'The scan found no user of it in this database, which does not show that nothing uses it. ' +
+              `If you are sure it is unused, delete it yourself: delete from vault.secrets where id = '${row.id}';`
+          });
+        } else {
+          process.stdout.write(
+            `\nVault secret ${row.name} (id ${row.id}) was created by this installer, and the scan found nothing in this database that uses it.\n` +
+            'The scan cannot see users outside this database. Deleting a credential cannot be undone.\n'
+          );
+          const answer = await ask(`Type the secret name (${row.name}) to delete it, or press Enter to keep it: `);
+          if (String(answer || '').trim() === row.name) confirmed.push({ id: row.id, name: row.name });
+          else kept.push({ name: row.name, why: 'you chose to keep it.' });
+        }
+      }
     }
-    await client.query('commit');
-    for (const k of retained) {
-      process.stdout.write(
-        `  ⊘ kept Vault secret ${k.name}: still used (or possibly used) by ${k.jobs.join(', ')}. ` +
-        'Remove those consumers first if the secret should go.\n'
-      );
+
+    await client.query('begin'); inTransaction = true;
+    for (const st of statements) await client.query(st);
+    const deleted = [];
+    for (const c of confirmed) {
+      // Re-checked by the statement itself: still marked as ours, still no visible consumer.
+      const gone = await client.query(rumenGuard.VAULT_DELETE_OWNED_SQL, [c.id, c.name]);
+      if (gone && Array.isArray(gone.rows) && gone.rows.length === 1) deleted.push(c.name);
+      else kept.push({ name: c.name, why: 'it changed after the scan (a consumer appeared, or the row is no longer marked as ours).' });
     }
+    await client.query('commit'); inTransaction = false;
+    for (const k of kept) process.stdout.write(`  ⊘ kept Vault secret ${k.name}: ${k.why}\n`);
+    for (const name of deleted) process.stdout.write(`  ✓ deleted Vault secret ${name} (created by this installer, confirmed by you)\n`);
     const left = await client.query(
       'select jobname from cron.job where jobname = any($1::text[])',
       [rumenGuard.RUMEN_CRON_JOBS.map((j) => j.jobname)]
@@ -1350,11 +1409,11 @@ async function runCleanup(flags, deps = {}) {
     }
     const vaultNote = !flags.includeVault
       ? ''
-      : (retained.length ? ` (rumen Vault secrets not used by a surviving cron were deleted; kept: ${retained.map((k) => k.name).join(', ')})` : ' (and the rumen Vault secrets, none still referenced)');
+      : ` (Vault secrets deleted: ${deleted.length ? deleted.join(', ') : 'none'}; kept: ${kept.length ? [...new Set(kept.map((k) => k.name))].join(', ') : 'none'})`;
     process.stdout.write(`✓ Rumen cron jobs removed from ${projectRef}${vaultNote}.\n`);
     return 0;
   } catch (err) {
-    try { await client.query('rollback'); } catch (rbErr) { process.stderr.write(`[init --rumen --cleanup] rollback failed: ${rbErr.message}\n`); }
+    await rollback();
     process.stderr.write(`\n[init --rumen --cleanup] failed, rolled back: ${err.message}\n`);
     return 14;
   } finally {
